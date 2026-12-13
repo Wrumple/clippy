@@ -2960,7 +2960,8 @@ mod tests {
         if short.contains('~') {
             assert_eq!(
                 long_path(&short).to_ascii_lowercase(),
-                exe.to_string_lossy().to_ascii_lowercase()
+                // (the temp folder itself can be named short: `C:\Users\RUNNER~1`)
+                long_path(&exe.to_string_lossy()).to_ascii_lowercase()
             );
         }
         // the name list sees through the short name of a real manager's install folder

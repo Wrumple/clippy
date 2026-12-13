@@ -1457,17 +1457,24 @@ fn a_row_scrolled_out_of_a_virtualized_list_is_found_and_acted_on() {
         tree.contains(" of 120 shown: find_elements name=... finds the rest)"),
         "{tree}"
     );
-    assert!(!tree.contains("file-0100.txt"), "{tree}");
+    assert!(!tree.contains("file-0100"), "{tree}");
 
     let found = call("find_elements", json!({"window": win, "name": "file-0100"}));
-    assert!(found.contains("ListItem \"file-0100.txt\""), "{found}");
+    // (a PC that hides file extensions lists the row as "file-0100")
+    let ext = if found.contains("file-0100.txt") {
+        ".txt"
+    } else {
+        ""
+    };
+    let (row100, row3) = (format!("file-0100{ext}"), format!("file-0003{ext}"));
+    assert!(found.contains(&format!("ListItem \"{row100}\"")), "{found}");
     assert!(found.contains("scrolled into view"), "{found}");
-    let far = ref_on(&found, "file-0100.txt");
+    let far = ref_on(&found, &row100);
 
     // act by name, the row out of view
     let said = call(
         "act",
-        json!({"window": win, "name": "file-0003.txt", "action": "select"}),
+        json!({"window": win, "name": row3, "action": "select"}),
     );
     assert!(said.contains("selected"), "{said}");
     // the list scrolled back to the top: the first row's element went with it, and its ref

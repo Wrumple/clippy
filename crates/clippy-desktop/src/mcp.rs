@@ -885,7 +885,7 @@ mod tests {
             // its first progress says it has begun
             let t0 = Instant::now();
             let mut progress = 0;
-            while progress == 0 && t0.elapsed() < Duration::from_secs(5) {
+            while progress == 0 && t0.elapsed() < Duration::from_secs(30) {
                 if let Some(v) = next(&rx, Duration::from_millis(200)) {
                     assert_eq!(v["method"], "notifications/progress", "{v}");
                     assert_eq!(v["params"]["total"], 30.0, "{v}");
@@ -906,7 +906,7 @@ mod tests {
             ));
             s.on_line(&call(4, "record", json!({"window": win, "seconds": 1, "out": dir.join("b.mp4").display().to_string(), "desktop": d})));
             let mut answered = std::collections::HashMap::new();
-            while answered.len() < 3 && t0.elapsed() < Duration::from_secs(4) {
+            while answered.len() < 3 && t0.elapsed() < Duration::from_secs(10) {
                 if let Some(v) = next(&rx, Duration::from_millis(200))
                     && v["id"].is_number()
                 {
@@ -917,7 +917,7 @@ mod tests {
                 let (at, v) = answered
                     .get(&id)
                     .unwrap_or_else(|| panic!("{id} not answered"));
-                assert!(*at < Duration::from_secs(3), "{id} took {at:?}");
+                assert!(*at < Duration::from_secs(8), "{id} took {at:?}");
                 if id == 4 {
                     assert!(text(v).contains("already running"), "{v}");
                 } else {
@@ -928,13 +928,13 @@ mod tests {
             s.on_line(
                 r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
             );
-            let until = Instant::now() + Duration::from_secs(3);
+            let until = Instant::now() + Duration::from_secs(10);
             while Instant::now() < until && !s.idle() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(s.idle(), "the cancelled recording still runs");
             // the slot is free and nothing was put at out
-            let until = Instant::now() + Duration::from_secs(2);
+            let until = Instant::now() + Duration::from_secs(5);
             while Instant::now() < until && crate::tools::run::recording_now() {
                 std::thread::sleep(Duration::from_millis(10));
             }

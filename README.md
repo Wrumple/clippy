@@ -55,7 +55,7 @@ ended pid 9372 (1 process(es))
 Most desktop tools for agents take a screenshot, guess a pixel and move your mouse. That is slow,
 costs a lot of tokens, breaks when a window is covered, and you cannot use your PC meanwhile.
 
-| | |
+| What you get | How |
 |---|---|
 | **Out of your way** | Apps run on a hidden desktop. Your pointer and keyboard are never used, and your screen shows only what needs you: the Yes / No box before a purchase, or clippy's browser when a site wants you to sign in. |
 | **Text first** | A window is read as its accessibility tree: names, values and a ref for every control. A whole dialog costs a few hundred tokens. Pictures and OCR are there for when the look matters. |
@@ -207,7 +207,7 @@ Found a way past one of these? See [SECURITY.md](SECURITY.md).
 
 Measured on one desktop PC (Windows 11, release build).
 
-| | |
+| What | Measured |
 |---|---|
 | `clippy serve`, idle | about 2 MB of private memory, no CPU |
 | `act` on a control | 1 to 10 ms in the server; about 0.3 s as a one-off command |
