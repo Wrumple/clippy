@@ -41,11 +41,16 @@
         Invoke-WebRequest -Uri $sum.browser_download_url -OutFile $sumFile -UseBasicParsing
 
         $want = (((Get-Content -Path $sumFile -Raw).Trim()) -split '\s+')[0].ToLower()
-        $have = (Get-FileHash -Path $zipFile -Algorithm SHA256).Hash.ToLower()
+        # (.NET, not Get-FileHash / Expand-Archive: those are missing in some PowerShell setups)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $stream = [IO.File]::OpenRead($zipFile)
+        try { $have = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
+        finally { $stream.Dispose(); $sha.Dispose() }
         if ($want -ne $have) { throw "Checksum mismatch for $($zip.name): expected $want, got $have." }
 
         $unpacked = Join-Path $work 'clippy'
-        Expand-Archive -Path $zipFile -DestinationPath $unpacked -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($zipFile, $unpacked)
         $exe = Join-Path $unpacked 'clippy.exe'
         if (-not (Test-Path $exe)) { throw "$($zip.name) holds no clippy.exe." }
 
