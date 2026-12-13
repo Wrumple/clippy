@@ -1,0 +1,14 @@
+name: Idea
+description: A tool, an option or an app clippy should handle
+labels: [idea]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: What you were trying to get an agent to do
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would have made it work

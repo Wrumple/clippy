@@ -384,6 +384,9 @@ fn run_cli(name: &str, rest: &[String]) -> i32 {
 /// server at user scope for Claude Code and Codex (install.rs). Again after a rebuild is
 /// harmless. `--home` / `--local` name other folders (the tests'): never the owner's own.
 fn install(rest: &[String]) -> i32 {
+    if let Some(code) = not_run("install", rest, &["--no-mcp", "--replace", "--no-path"]) {
+        return code;
+    }
     let flag = |name: &str| {
         rest.iter()
             .position(|a| a == name)
@@ -427,6 +430,34 @@ fn install(rest: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `install` / `uninstall` asked for help, or given an argument they do not know: the exit
+/// code, and NOTHING is changed (as built, `install --help` installed: the flag was ignored).
+/// `plain` are the command's own switches; the folders' flags and the program's own
+/// ([`Ext::install_flags`]) each take a value.
+fn not_run(command: &str, rest: &[String], plain: &[&str]) -> Option<i32> {
+    if rest
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "/?" | "help"))
+    {
+        return Some(help(None));
+    }
+    let mut i = 0;
+    while let Some(a) = rest.get(i).map(String::as_str) {
+        if plain.contains(&a) {
+            i += 1;
+        } else if matches!(a, "--local" | "--home" | "--path-key")
+            || ext().install_flags.contains(&a)
+        {
+            i += 2;
+        } else {
+            let p = brand().program;
+            eprintln!("{p} {command}: unknown argument {a}: nothing was changed ({p} help)");
+            return Some(2);
+        }
+    }
+    None
 }
 
 /// The user's `Path` that `install` / `uninstall` change, when the brand wants it there: None
@@ -476,6 +507,9 @@ fn folders(rest: &[String]) -> Option<(std::path::PathBuf, std::path::PathBuf)> 
 
 /// `uninstall [--purge]` (install.rs `uninstall`).
 fn uninstall(rest: &[String]) -> i32 {
+    if let Some(code) = not_run("uninstall", rest, &["--purge", "--no-path"]) {
+        return code;
+    }
     let Some((local, home)) = folders(rest) else {
         eprintln!("LOCALAPPDATA / USERPROFILE not set");
         return 1;
@@ -667,6 +701,49 @@ pub fn main(ext: Ext) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `install --help` and a mistyped flag change nothing (as built both installed: into the
+    /// user's own folders, over their skill file and onto their Path).
+    #[test]
+    fn install_and_uninstall_given_help_or_an_unknown_argument_change_nothing() {
+        let dir = std::env::temp_dir().join(format!("clippy-cli-args-{}", std::process::id()));
+        let (local, home) = (dir.join("local"), dir.join("home"));
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let at = |more: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = more.iter().map(|s| s.to_string()).collect();
+            v.extend(["--local".to_string(), local.display().to_string()]);
+            v.extend(["--home".to_string(), home.display().to_string()]);
+            v
+        };
+        let empty = |d: &std::path::Path| std::fs::read_dir(d).unwrap().next().is_none();
+        for command in ["install", "uninstall"] {
+            for (flag, code) in [
+                ("--help", 0),
+                ("-h", 0),
+                ("/?", 0),
+                ("--bogus", 2),
+                ("now", 2),
+            ] {
+                assert_eq!(run(&at(&[command, flag])), code, "{command} {flag}");
+                assert!(
+                    empty(&local) && empty(&home),
+                    "{command} {flag} wrote something"
+                );
+            }
+        }
+        // the flags it has are still taken, each with its value
+        assert!(
+            not_run(
+                "install",
+                &at(&["--no-mcp", "--replace", "--no-path"]),
+                &["--no-mcp", "--replace", "--no-path"]
+            )
+            .is_none()
+        );
+        assert!(not_run("uninstall", &at(&["--purge"]), &["--purge", "--no-path"]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn key_value_arguments_keep_their_types() {

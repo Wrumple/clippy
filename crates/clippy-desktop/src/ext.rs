@@ -160,6 +160,9 @@ pub struct Ext {
     pub former: Option<Former>,
     /// Environment variables the MCP server entry carries, from `install`'s arguments.
     pub install_env: Option<InstallEnv>,
+    /// `install`'s flags of the program's own, each followed by a value (`--data <folder>`):
+    /// any other argument `install` does not know is refused before anything is changed.
+    pub install_flags: &'static [&'static str],
     /// `install` adds the program's folder to the user's `Path` (and `uninstall` takes it out),
     /// so a new terminal runs it by name; `install --no-path` skips it.
     pub add_to_path: bool,
@@ -181,6 +184,7 @@ impl Ext {
         headless_switch: None,
         former: None,
         install_env: None,
+        install_flags: &[],
         add_to_path: true,
     };
 }

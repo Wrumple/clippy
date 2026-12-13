@@ -4,18 +4,205 @@
 
 <p align="center">
   <a href="https://github.com/tutlouise/clippy/actions/workflows/ci.yml"><img src="https://github.com/tutlouise/clippy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/tutlouise/clippy/releases/latest"><img src="https://img.shields.io/github/v/release/tutlouise/clippy?color=5eead4" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5eead4" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-60a5fa" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/built%20with-Rust-e6edf7" alt="Built with Rust">
   <img src="https://img.shields.io/badge/protocol-MCP-b6c2d6" alt="Model Context Protocol">
 </p>
 
-**clippy lets an AI agent see and use Windows apps without taking over your PC.**
-It is one small Rust program: an [MCP](https://modelcontextprotocol.io) server for agents such as
-Claude Code, Codex and Cursor, and a command-line tool for you.
+<h3 align="center">Give your AI agent its own Windows desktop. Keep yours.</h3>
 
-The apps the agent starts run on a **hidden desktop**. Your screen, your pointer and your keyboard
-stay yours while it works.
+clippy is an [MCP](https://modelcontextprotocol.io) server that lets Claude Code, Codex, Cursor
+and other agents open, read and drive real Windows apps on a **hidden desktop**. Your screen, your
+pointer and your keyboard stay yours while it works.
+
+It is one 2.8 MB Rust program. No account, no cloud, no telemetry.
+
+<p align="center">
+  <img src="assets/demo.gif" width="860" alt="A terminal runs clippy commands: launch Character Map on a hidden desktop, read its controls as text, select a font and toggle a checkbox by ref, take a marked picture, stop the app. The app never appears on the user's screen.">
+</p>
+
+## Quick start
+
+In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/tutlouise/clippy/main/install.ps1 | iex
+```
+
+This downloads the latest release, checks its checksum and registers clippy with Claude Code and
+Codex ([what the script does](install.ps1), [other ways to install](#install)). Then open a new
+terminal, start your agent and ask:
+
+> Use clippy to open Character Map, switch the font to Wingdings and tell me what the first
+> character looks like.
+
+Nothing appears on your screen. The agent answers anyway.
+
+## Why clippy
+
+Most desktop tools for agents take a screenshot, guess a pixel and move your mouse. That is slow,
+costs a lot of tokens, breaks when a window is covered, and you cannot use your PC meanwhile.
+
+| What you get | How |
+|---|---|
+| **Out of your way** | Apps run on a hidden desktop. Your pointer and keyboard are never used, and your screen shows only what needs you: the Yes / No box before a purchase, or clippy's browser when a site wants you to sign in. |
+| **Text first** | A window is read as its accessibility tree: names, values and a ref for every control. A whole dialog costs a few hundred tokens. Pictures and OCR are there for when the look matters. |
+| **Acts without the pointer** | `act` presses, types, toggles, selects and scrolls through UI Automation. It works on covered and minimized windows and answers in milliseconds. |
+| **The web as text** | `web` drives a browser of clippy's own and reads pages as text with refs to click and fill. You sign in to a site yourself; the agent never sees the password. |
+| **Private stays private** | Password managers, a browser on your own profile and apps you list as private are never read and are blacked out of every picture and recording. Password fields are never read. |
+| **Asks before spending** | A press that looks like a purchase puts a Yes / No box on your screen first. Only your own click answers Yes. |
+| **Small** | One 2.8 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install. |
+
+## What you can ask for
+
+**Let a coding agent test the app it just built.** This is the big one. An agent that writes a
+desktop app normally cannot see it. With clippy it starts the build, reads the window, clicks
+through it and shows you a picture or a short video, while you keep typing in your editor.
+
+> Run the build and open the settings window. Check that the Save button is disabled until a name
+> is typed, and show me a screenshot.
+
+> Record ten seconds of the new loading animation so I can look at it.
+
+**Drive apps that have no API.**
+
+> Open the installer and click through it with the defaults. Tell me where it stops.
+
+> Wait until the export window says Done, then read the file path from it.
+
+**Use the web like a person would.**
+
+> Find three 1 TB NVMe drives under $80 on Amazon and put the best one in the cart.
+
+It reads pages as text and stops for your Yes before anything is bought.
+
+**Look at the machine.**
+
+> What is using all my memory? Is anything stuck?
+
+## How it compares
+
+| | clippy | Screenshot-and-click tools | Browser-only tools |
+|---|---|---|---|
+| Works with desktop apps | Yes | Yes | No |
+| Your mouse and keyboard stay free | Yes | No | Yes |
+| How a window is read | Text with refs; pictures when asked | A picture at every step | Page text |
+| Covered or minimized windows | Work | Do not | Not applicable |
+| Private windows kept from the model | Yes | Whatever is on screen is sent | Not applicable |
+| Asks you before a purchase | Yes | Varies | Varies |
+| Runs on | Windows | Varies | Anywhere |
+
+## Install
+
+**The one-liner** (above) is the short way. By hand:
+
+1. Download the zip from [Releases](https://github.com/tutlouise/clippy/releases/latest) and unpack
+   it anywhere. Or build it: `git clone https://github.com/tutlouise/clippy`, then
+   `cargo build --release` (the program lands in `target\release`).
+2. In that folder run `.\clippy.exe install`.
+3. Open a new terminal and run `clippy doctor`. It checks what the tools need on this PC, one line
+   each.
+
+`install` copies the program to `%LOCALAPPDATA%\Clippy\bin`, registers the MCP server `clippy`
+with Claude Code and Codex where they are installed, adds a short skill file that tells the agent
+when to use it, and puts `clippy` on your PATH. It only touches its own entries: a server named
+`clippy` that belongs to another program is left alone. `clippy uninstall` takes it all back out.
+
+### Other MCP clients
+
+`clippy mcp-config` prints the entry with the right path for your PC:
+
+```json
+{
+  "mcpServers": {
+    "clippy": {
+      "command": "C:\\Users\\you\\AppData\\Local\\Clippy\\bin\\clippy.exe",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+<details>
+<summary><b>Cursor</b></summary>
+
+Paste it into `%USERPROFILE%\.cursor\mcp.json` (or `.cursor\mcp.json` in a project).
+</details>
+
+<details>
+<summary><b>Claude Desktop</b></summary>
+
+Settings, Developer, Edit Config opens `claude_desktop_config.json`. Paste it there and restart
+the app.
+</details>
+
+<details>
+<summary><b>VS Code (GitHub Copilot agent mode)</b></summary>
+
+VS Code names the list `servers`. In `.vscode\mcp.json`:
+
+```json
+{
+  "servers": {
+    "clippy": {
+      "type": "stdio",
+      "command": "C:\\Users\\you\\AppData\\Local\\Clippy\\bin\\clippy.exe",
+      "args": ["serve"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>Gemini CLI</b></summary>
+
+Paste it into `%USERPROFILE%\.gemini\settings.json`.
+</details>
+
+<details>
+<summary><b>Claude Code or Codex, by hand</b></summary>
+
+`clippy install` does this for you. The commands it stands for:
+
+```powershell
+claude mcp add -s user clippy -- "$env:LOCALAPPDATA\Clippy\bin\clippy.exe" serve
+codex mcp add clippy -- "$env:LOCALAPPDATA\Clippy\bin\clippy.exe" serve
+```
+</details>
+
+Any other client that speaks MCP over stdio works the same way: the command is `clippy.exe`, the
+one argument is `serve`.
+
+## Tools
+
+Every tool is also a command: `clippy <tool> key=value ...`. `clippy help <tool>` explains one.
+
+| Tool | What it does |
+|---|---|
+| `launch` | Start an app on the hidden desktop |
+| `apps` | List, close or stop the apps there |
+| `overview` | Monitors, the window in front, every window front to back |
+| `ui_tree` | A window's controls as text, each with a ref to act on |
+| `find_elements` | Search a window's controls by name, type, id or value |
+| `act` | Click, type, toggle, expand, select, scroll or read a control. No pointer |
+| `screenshot` | A picture of a window (even a covered one), a region or the screen, with numbered marks if asked |
+| `ocr` | Read text from pixels with Windows' own OCR, each line with its box |
+| `record` | Record a window or the screen to an MP4, with the app's own sound if asked |
+| `wait_for` | Wait for a window, a control or some text to appear or go |
+| `web` | clippy's own browser: open a page, read it as text, click, fill |
+| `window` | Focus, minimize, maximize, restore, close or move a window |
+| `input` | Pointer and key events for the few things `act` can't do. On your own screen it moves your pointer |
+| `clipboard` | Read or write the clipboard (your own screen only) |
+| `processes` | Running processes with CPU and memory |
+| `process` | One process: path, command line, parents, children, windows |
+| `system` | CPU, memory, disks, battery, uptime, lock and idle state |
+
+## On the command line
+
+The same tools work from a terminal, which is the quickest way to see what an agent sees. This is
+a real session:
 
 ```console
 > clippy launch command=charmap.exe
@@ -50,87 +237,19 @@ ended pid 9372 (1 process(es))
   <sub>The same window as <code>clippy screenshot marks=true</code> sees it. It was never on the screen.</sub>
 </p>
 
-## Why clippy
-
-Most desktop tools for agents take a screenshot, guess a pixel and move your mouse. That is slow,
-costs a lot of tokens, breaks when a window is covered, and you cannot use your PC meanwhile.
-
-| What you get | How |
-|---|---|
-| **Out of your way** | Apps run on a hidden desktop. Your pointer and keyboard are never used, and your screen shows only what needs you: the Yes / No box before a purchase, or clippy's browser when a site wants you to sign in. |
-| **Text first** | A window is read as its accessibility tree: names, values and a ref for every control. A whole dialog costs a few hundred tokens. Pictures and OCR are there for when the look matters. |
-| **Acts without the pointer** | `act` presses, types, toggles, selects and scrolls through UI Automation. It works on covered and minimized windows and answers in milliseconds. |
-| **The web as text** | `web` drives a browser of clippy's own and reads pages as text with refs to click and fill. You sign in to a site yourself; the agent never sees the password. |
-| **Private stays private** | Password managers, a browser on your own profile and apps you list as private are never read and are blacked out of every picture and recording. Password fields are never read. |
-| **Asks before spending** | A press that looks like a purchase puts a Yes / No box on your screen first. Only your own click answers Yes. |
-| **Small** | One 2.8 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install, no account, no telemetry. |
-
-## Install
-
-**1. Get it.** Download the zip for your PC from [Releases](https://github.com/tutlouise/clippy/releases)
-and unpack it anywhere, or build it:
+A web page comes back as text, with a ref for everything that can be pressed or filled:
 
 ```console
-git clone https://github.com/tutlouise/clippy
-cd clippy
-cargo build --release
+> clippy web action=open url=https://example.com
+Example Domain
+https://example.com/
+lines 1-7 of 7 (the end)
+
+This domain is for use in documentation examples without needing permission. This is not a service; ...
+[Learn more](e48)
+
+> clippy web action=click ref=e48
 ```
-
-**2. Install it.** In the folder with `clippy.exe` (`target\release` after a build):
-
-```console
-.\clippy.exe install
-```
-
-This copies the program to `%LOCALAPPDATA%\Clippy\bin`, registers the MCP server `clippy` with
-Claude Code and Codex where they are installed, adds a short skill file that tells the agent when
-to use it, and puts `clippy` on your PATH. It only touches its own entries: a server named
-`clippy` that belongs to another program is left alone. `clippy uninstall` takes it all back out.
-
-**3. Check it.** Open a new terminal, then:
-
-```console
-clippy doctor
-```
-
-**Another MCP client?** `clippy mcp-config` prints the entry to paste into its settings:
-
-```json
-{
-  "mcpServers": {
-    "clippy": {
-      "command": "C:\\Users\\you\\AppData\\Local\\Clippy\\bin\\clippy.exe",
-      "args": ["serve"]
-    }
-  }
-}
-```
-
-Then ask your agent: *"use clippy to open Character Map and tell me what font it shows"*.
-
-## Tools
-
-Every tool is also a command: `clippy <tool> key=value ...`. `clippy help <tool>` explains one.
-
-| Tool | What it does |
-|---|---|
-| `launch` | Start an app on the hidden desktop |
-| `apps` | List, close or stop the apps there |
-| `overview` | Monitors, the window in front, every window front to back |
-| `ui_tree` | A window's controls as text, each with a ref to act on |
-| `find_elements` | Search a window's controls by name, type, id or value |
-| `act` | Click, type, toggle, expand, select, scroll or read a control. No pointer |
-| `screenshot` | A picture of a window (even a covered one), a region or the screen, with numbered marks if asked |
-| `ocr` | Read text from pixels with Windows' own OCR, each line with its box |
-| `record` | Record a window or the screen to an MP4, with the app's own sound if asked |
-| `wait_for` | Wait for a window, a control or some text to appear or go |
-| `web` | clippy's own browser: open a page, read it as text, click, fill |
-| `window` | Focus, minimize, maximize, restore, close or move a window |
-| `input` | Pointer and key events for the few things `act` can't do. On your own screen it moves your pointer |
-| `clipboard` | Read or write the clipboard (your own screen only) |
-| `processes` | Running processes with CPU and memory |
-| `process` | One process: path, command line, parents, children, windows |
-| `system` | CPU, memory, disks, battery, uptime, lock and idle state |
 
 ## How it works
 
@@ -197,6 +316,8 @@ Other things you should know before you run it:
 - **The helper DLL** (`clippy_ghost.dll`) is loaded into ghost apps through a window-event hook.
   It only acts in a process clippy started, and all it does is cloak that app's windows. Its
   source is [one file](crates/clippy-ghost/src/lib.rs).
+- **Do not start online games through clippy.** A game with anti-cheat can treat any helper DLL
+  in its process as tampering. clippy does not know which games those are.
 - **The binaries are not code-signed.** Windows SmartScreen may warn about a download. Release
   zips carry a [build attestation](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)
   you can check with `gh attestation verify <zip> -R tutlouise/clippy`, or build from source.
@@ -227,6 +348,16 @@ Measured on one desktop PC (Windows 11, release build).
   sound needs Windows 11.
 - Building from source needs Rust 1.89 or later.
 
+## Roadmap
+
+Planned, in rough order. Say what you need in [Discussions](https://github.com/tutlouise/clippy/discussions).
+
+- `winget` and Scoop packages
+- Code-signed releases
+- ARM64 builds
+- `web` on Chrome, Brave and Firefox as well as Edge
+- A live view of the hidden desktop, to watch an agent work in a window of your own
+
 ## Build and test
 
 ```console
@@ -236,6 +367,7 @@ cargo clippy --all-targets -- -D warnings   # the Rust linter, no relation
 ```
 
 The tests open their windows on private desktops, so running them does not disturb your screen.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the rules for a change.
 
 ## Make your own
 
@@ -251,15 +383,29 @@ It is named for being a helper on your desktop.
 **Is this the Rust linter?** No. That is [rust-clippy](https://github.com/rust-lang/rust-clippy)
 (`cargo clippy`).
 
+**Which agents does it work with?** Any MCP client that can start a local program: Claude Code,
+Codex, Cursor, Claude Desktop, VS Code, Gemini CLI and others. It also works with no agent at all,
+from a terminal.
+
+**Does it need administrator rights?** No. It installs and runs as you.
+
 **Does it work on macOS or Linux?** No. It is built on Windows desktops, UI Automation and
 Windows' own OCR and media stack.
 
 **Can I watch the agent work?** Yes. `clippy headless off` makes tools work on your screen, or
-ask for pictures with `clippy screenshot`.
+ask for pictures with `clippy screenshot` and videos with `clippy record`.
 
 **Does the agent see my screen?** Only when it asks for `desktop=real` or you turned headless
 off, and never your private windows.
 
+**Which apps work?** Anything that exposes its controls to Windows works best: Win32, WinForms,
+WPF, WinUI, Electron and browsers. Apps that draw everything themselves (games, canvases, some Qt
+apps) are read with `ocr` and pictures.
+
+**Windows warned me about the download.** The release is not code-signed yet. Check the zip with
+`gh attestation verify`, or build from source.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). If clippy saved you from a fight over your own mouse, a star helps other people
+find it.

@@ -11,4 +11,6 @@ First public release.
   ghost apps.
 - Private windows are never read and are blacked out of pictures and recordings.
 - A press that spends money asks the owner first.
-- `clippy install`, `uninstall`, `doctor`, `mcp-config`, `help`.
+- `clippy install`, `uninstall`, `doctor`, `mcp-config`, `help`. `install --help` prints the help,
+  and an argument `install` or `uninstall` does not know is refused before anything is changed.
+- `install.ps1`: a one-line install from the latest release, with a checksum check.
