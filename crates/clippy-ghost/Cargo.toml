@@ -1,0 +1,15 @@
+[package]
+name = "clippy-ghost"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "clippy's helper DLL inside a ghost app: cloaks each window of an app an agent started as Windows creates it, before it can show on the user's screen."
+repository = "https://github.com/tutlouise/clippy"
+readme = "../../README.md"
+keywords = ["windows", "dwm", "cloak", "agent", "desktop"]
+categories = ["os::windows-apis"]
+
+[lib]
+crate-type = ["cdylib"]

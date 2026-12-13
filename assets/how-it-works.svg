@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-label="How clippy works: the agent talks to clippy over MCP; clippy runs apps on a hidden desktop and leaves your desktop alone">
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#60a5fa"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#8fa3bf"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="520" rx="20" fill="#0d1420"/>
+
+  <g font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif">
+    <!-- the agent -->
+    <rect x="48" y="176" width="252" height="168" rx="14" fill="#131c2e" stroke="#2a3850" stroke-width="2"/>
+    <text x="174" y="232" text-anchor="middle" font-size="26" font-weight="700" fill="#f3f6fb">Your AI agent</text>
+    <text x="174" y="268" text-anchor="middle" font-size="18" fill="#b6c2d6">Claude Code, Codex,</text>
+    <text x="174" y="294" text-anchor="middle" font-size="18" fill="#b6c2d6">Cursor, any MCP client</text>
+
+    <!-- the link -->
+    <line x1="308" y1="260" x2="436" y2="260" stroke="#8fa3bf" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <text x="372" y="244" text-anchor="middle" font-size="16" fill="#8fa3bf">MCP (stdio)</text>
+
+    <!-- clippy -->
+    <rect x="444" y="152" width="252" height="216" rx="14" fill="#0b111b" stroke="url(#accent)" stroke-width="3"/>
+    <text x="570" y="206" text-anchor="middle" font-size="30" font-weight="700" fill="#f3f6fb">clippy</text>
+    <g font-size="17" fill="#b6c2d6">
+      <text x="570" y="244" text-anchor="middle">reads windows as text</text>
+      <text x="570" y="270" text-anchor="middle">pictures and OCR</text>
+      <text x="570" y="296" text-anchor="middle">acts without the pointer</text>
+      <text x="570" y="322" text-anchor="middle">a web page as text</text>
+    </g>
+    <text x="570" y="350" text-anchor="middle" font-size="14" fill="#5eead4">no account, no telemetry</text>
+
+    <!-- hidden desktop -->
+    <path d="M696 220 C 760 220, 760 130, 826 130" fill="none" stroke="#8fa3bf" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="834" y="40" width="398" height="212" rx="14" fill="#131c2e" stroke="#5eead4" stroke-width="2" stroke-dasharray="8 7"/>
+    <text x="858" y="82" font-size="23" font-weight="700" fill="#f3f6fb">A hidden desktop</text>
+    <text x="858" y="110" font-size="17" fill="#b6c2d6">The apps the agent starts live here.</text>
+    <g>
+      <rect x="858" y="132" width="160" height="96" rx="8" fill="#0b111b" stroke="#2a3850" stroke-width="2"/>
+      <rect x="858" y="132" width="160" height="20" rx="8" fill="#1c2940"/>
+      <rect x="872" y="166" width="96" height="8" rx="4" fill="#33435e"/>
+      <rect x="872" y="184" width="124" height="8" rx="4" fill="#33435e"/>
+      <rect x="872" y="202" width="56" height="14" rx="5" fill="url(#accent)"/>
+      <rect x="1040" y="148" width="168" height="80" rx="8" fill="#0b111b" stroke="#2a3850" stroke-width="2"/>
+      <rect x="1040" y="148" width="168" height="20" rx="8" fill="#1c2940"/>
+      <rect x="1054" y="182" width="118" height="8" rx="4" fill="#33435e"/>
+      <rect x="1054" y="200" width="84" height="8" rx="4" fill="#33435e"/>
+    </g>
+
+    <!-- your desktop -->
+    <path d="M696 300 C 760 300, 760 388, 826 388" fill="none" stroke="#56657e" stroke-width="2.5" stroke-dasharray="5 6" marker-end="url(#arrow)"/>
+    <text x="748" y="440" text-anchor="middle" font-size="15" fill="#8fa3bf">only with</text>
+    <text x="748" y="460" text-anchor="middle" font-size="15" fill="#8fa3bf">desktop=real</text>
+    <rect x="834" y="284" width="398" height="196" rx="14" fill="#131c2e" stroke="#2a3850" stroke-width="2"/>
+    <text x="858" y="326" font-size="23" font-weight="700" fill="#f3f6fb">Your desktop</text>
+    <text x="858" y="354" font-size="17" fill="#b6c2d6">Your screen, pointer and keyboard stay yours.</text>
+    <g font-size="16" fill="#b6c2d6">
+      <rect x="858" y="376" width="20" height="20" rx="5" fill="#0b111b" stroke="#5eead4" stroke-width="2"/>
+      <path d="M863 386 l4 4 l7 -8" fill="none" stroke="#5eead4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="890" y="392">Password managers are never shown</text>
+      <rect x="858" y="406" width="20" height="20" rx="5" fill="#0b111b" stroke="#5eead4" stroke-width="2"/>
+      <path d="M863 416 l4 4 l7 -8" fill="none" stroke="#5eead4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="890" y="422">Your own browser profile is never shown</text>
+      <rect x="858" y="436" width="20" height="20" rx="5" fill="#0b111b" stroke="#5eead4" stroke-width="2"/>
+      <path d="M863 446 l4 4 l7 -8" fill="none" stroke="#5eead4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="890" y="452">A purchase asks you first</text>
+    </g>
+  </g>
+</svg>

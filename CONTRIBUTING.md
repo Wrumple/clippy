@@ -1,0 +1,34 @@
+# Contributing
+
+Thanks for looking. Bug reports with the exact command and its answer are the most useful thing
+you can send.
+
+## Build and test
+
+```console
+cargo build
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+Tests that need a window open it on a private desktop: running them shows nothing on your screen
+and never moves your pointer.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/clippy-desktop` | The library and `clippy.exe` |
+| `crates/clippy-desktop/src/tools` | One module per group of tools; `schema.rs` is what an agent reads |
+| `crates/clippy-desktop/src/private.rs`, `gate.rs` | The private-window rules and the purchase question |
+| `crates/clippy-desktop/src/mcp.rs`, `worker.rs` | The MCP server and its per-desktop threads |
+| `crates/clippy-ghost` | The helper DLL for ghost apps |
+
+## Rules for a change
+
+- A fix comes with a test that fails without it.
+- Tests are quick (about a second) and wait on events, not sleeps.
+- Nothing a test does may show on the screen, take focus, or move the pointer.
+- Text an agent reads (tool descriptions, answers, errors) is short and says what to do next.
+  The tool list is read on every turn of every session, so it has a size budget, and a test keeps it.
+- A change to what is private or what asks before spending needs its reasoning in the pull request.

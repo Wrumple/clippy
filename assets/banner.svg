@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="clippy: eyes and hands on the Windows desktop for AI agents">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1420"/>
+      <stop offset="1" stop-color="#131c2e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#60a5fa"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="400" rx="20" fill="url(#bg)"/>
+  <rect width="1280" height="400" rx="20" fill="url(#grid)"/>
+
+  <!-- the mark: a window that is seen (the eye) and used (the pointer) -->
+  <g transform="translate(96 104)">
+    <rect x="0" y="0" width="192" height="152" rx="18" fill="#0b111b" stroke="url(#accent)" stroke-width="5"/>
+    <line x1="0" y1="36" x2="192" y2="36" stroke="url(#accent)" stroke-width="5"/>
+    <circle cx="24" cy="18" r="5" fill="#5eead4"/>
+    <circle cx="44" cy="18" r="5" fill="#5eead4" fill-opacity="0.55"/>
+    <circle cx="64" cy="18" r="5" fill="#5eead4" fill-opacity="0.28"/>
+    <path d="M38 92 Q88 44 138 92 Q88 140 38 92 Z" fill="none" stroke="#e6edf7" stroke-width="5" stroke-linejoin="round"/>
+    <circle cx="88" cy="92" r="15" fill="url(#accent)"/>
+    <path d="M150 104 L150 172 L167 156 L180 184 L193 178 L180 150 L203 150 Z" fill="#e6edf7" stroke="#0b111b" stroke-width="4" stroke-linejoin="round"/>
+  </g>
+
+  <g font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif">
+    <text x="356" y="172" font-size="92" font-weight="700" fill="#f3f6fb" letter-spacing="-2">clippy</text>
+    <text x="360" y="226" font-size="31" font-weight="400" fill="#b6c2d6">Eyes and hands on the Windows desktop for AI agents</text>
+
+    <g font-size="19" font-weight="600" fill="#d7e0ee">
+      <g transform="translate(360 262)">
+        <rect width="214" height="40" rx="20" fill="#ffffff" fill-opacity="0.06" stroke="#ffffff" stroke-opacity="0.14"/>
+        <text x="107" y="26" text-anchor="middle">MCP server + CLI</text>
+      </g>
+      <g transform="translate(588 262)">
+        <rect width="262" height="40" rx="20" fill="#ffffff" fill-opacity="0.06" stroke="#ffffff" stroke-opacity="0.14"/>
+        <text x="131" y="26" text-anchor="middle">works on a hidden desktop</text>
+      </g>
+      <g transform="translate(864 262)">
+        <rect width="246" height="40" rx="20" fill="#ffffff" fill-opacity="0.06" stroke="#ffffff" stroke-opacity="0.14"/>
+        <text x="123" y="26" text-anchor="middle">one small Rust program</text>
+      </g>
+    </g>
+  </g>
+</svg>

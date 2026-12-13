@@ -1,0 +1,1537 @@
+//! `act`, `window`, `input` and `clipboard`, and the spend check before a press that spends.
+
+use super::look::{resolve, window_arg};
+use super::*;
+use crate::private;
+use crate::uia;
+use crate::win::{self, Win};
+use std::time::Duration;
+use windows::Win32::Foundation::HWND;
+
+/// The element an act/input call names: by ref, or found in a window by name/type/id.
+fn element(
+    ctx: &mut Ctx,
+    a: &Value,
+) -> Result<
+    (
+        isize,
+        windows::Win32::UI::Accessibility::IUIAutomationElement,
+    ),
+    String,
+> {
+    let p = private::scan();
+    if let Some(r) = arg_str(a, "ref") {
+        let e = ctx.refs.get(r).cloned().ok_or_else(|| {
+            format!("unknown ref {r} (refs come from ui_tree, find_elements or screenshot marks)")
+        })?;
+        if p.has(win::pid_of(HWND(e.hwnd as *mut _))) {
+            return Err("that element is in a private window".into());
+        }
+        let u = ctx.uia()?;
+        return Ok((e.hwnd, u.resolve_item(&e)?));
+    }
+    let w = win::resolve(
+        window_arg(a).ok_or("give ref, or window with name/type/automation_id")?,
+        &p,
+    )?;
+    let ctype = match arg_str(a, "type") {
+        Some(t) => Some(uia::type_id(t).ok_or_else(|| format!("unknown control type {t:?}"))?),
+        None => None,
+    };
+    let (name, aid) = (arg_str(a, "name"), arg_str(a, "automation_id"));
+    if name.is_none() && aid.is_none() && ctype.is_none() {
+        return Err("give name, type or automation_id to pick the element".into());
+    }
+    let u = ctx.uia()?;
+    let root = u.window(w.h())?;
+    let mut found = u.find(&root, &p, name, ctype, aid, None, false, 1)?;
+    if found.is_empty() {
+        // a row a virtualized list holds no element for (scrolled out of view)
+        found = u.find_virtual(&root, &p, name, ctype, aid, false, false, 1)?;
+    }
+    let n = found
+        .into_iter()
+        .next()
+        .ok_or("no such element in that window")?;
+    Ok((w.hwnd, n.el))
+}
+
+/// The longest an act waits for the app to answer it before its new state is read.
+const STIR_MAX: Duration = Duration::from_millis(120);
+
+thread_local! {
+    static STIRRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn on_stir(
+    _h: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    _w: HWND,
+    _obj: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // a location change fires while anything moves; it says nothing about the act
+    if event != windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_LOCATIONCHANGE {
+        STIRRED.with(|s| s.set(true));
+    }
+}
+
+/// The acted app's first answer: a WinEvent hook on its process, set before the act, so the
+/// state is read as soon as the app has done something (a state, value, name, focus or
+/// window event) instead of after a fixed time. An out-of-context hook: it never delays the
+/// owner's input.
+struct Stir(windows::Win32::UI::Accessibility::HWINEVENTHOOK);
+
+impl Stir {
+    fn watch(hwnd: isize) -> Stir {
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EVENT_MIN, EVENT_OBJECT_END, WINEVENT_OUTOFCONTEXT,
+        };
+        STIRRED.with(|s| s.set(false));
+        let pid = win::pid_of(HWND(hwnd as *mut _));
+        // SAFETY: a hook on this thread for one process, removed on drop; the callback only
+        // sets a flag. pid 0 (unknown) would watch every process: then no hook.
+        let h = if pid == 0 {
+            Default::default()
+        } else {
+            unsafe {
+                SetWinEventHook(
+                    EVENT_MIN,
+                    EVENT_OBJECT_END,
+                    None,
+                    Some(on_stir),
+                    pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            }
+        };
+        Stir(h)
+    }
+
+    /// Wait for the app's first event after the act, up to `max` (at once when there is no
+    /// hook). How long it waited.
+    fn wait(&self, max: Duration) -> Duration {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS,
+            MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+        };
+        let t0 = std::time::Instant::now();
+        if self.0.is_invalid() {
+            return Duration::ZERO;
+        }
+        loop {
+            // SAFETY: the messages of this thread's queue (a WinEvent arrives as one)
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let left = max.saturating_sub(t0.elapsed());
+            if STIRRED.with(|s| s.get()) || left.is_zero() {
+                return t0.elapsed();
+            }
+            // SAFETY: waits on this thread's message queue only.
+            unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    None,
+                    left.as_millis().max(1) as u32,
+                    QS_ALLINPUT,
+                    MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Stir {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: the hook set in `watch`.
+            unsafe {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(self.0);
+            }
+        }
+    }
+}
+
+/// The window in front of the desktop an act ran on. `GetForegroundWindow` answers for the
+/// input desktop only (on a thread of any other desktop it is 0): on a hidden desktop the front
+/// is the frontmost window an app shows there ([`win::front_here`]); for a ghost app, none (its
+/// windows are never in front).
+fn front_of(wins: &[Win]) -> Option<Win> {
+    if crate::desktop::ghost() {
+        return None;
+    }
+    if crate::desktop::on_hidden() {
+        return win::front_here(wins);
+    }
+    let fg = win::root_of(HWND(win::foreground() as *mut _)).0 as isize;
+    wins.iter().find(|w| fg != 0 && w.hwnd == fg).cloned()
+}
+
+fn after(
+    ctx: &mut Ctx,
+    hwnd: isize,
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    stir: &Stir,
+) -> String {
+    stir.wait(STIR_MAX);
+    let p = private::scan();
+    let mut s = String::new();
+    if let Ok(u) = ctx.uia()
+        && let Ok(n) = u.current(el)
+    {
+        s.push_str(&format!("\nnow: {}", n.line()));
+    }
+    if let Some(w) = front_of(&win::list(true, &p))
+        && w.hwnd != hwnd
+    {
+        s.push_str(&format!("\nin front: {}", w.line()));
+    }
+    s
+}
+
+pub fn act(ctx: &mut Ctx, a: &Value) -> R {
+    let action = arg_str(a, "action")
+        .ok_or("give action")?
+        .to_ascii_lowercase();
+    let (hwnd, el) = element(ctx, a)?;
+    if matches!(
+        action.as_str(),
+        "set_value" | "set" | "fill" | "type" | "keys"
+    ) && is_address_bar(&el)
+    {
+        return Err(ADDRESS_BAR.into());
+    }
+    if matches!(action.as_str(), "type" | "keys") {
+        return act_keys(ctx, a, &action, hwnd, &el);
+    }
+    // a press that spends the owner's money takes their yes first (gate.rs), in any window
+    if crate::gate::presses(&action) {
+        let n = ctx.uia()?.current(&el)?;
+        ask_if_spends(
+            ctx,
+            win::root_of(HWND(hwnd as *mut _)),
+            Some(&el),
+            &n.name,
+            n.ctype,
+        )?;
+    }
+    if matches!(action.as_str(), "right_click" | "double_click" | "hover") {
+        let u = ctx.uia()?;
+        let n = u.current(&el)?;
+        if n.rect.empty() {
+            return Err("it has no place on screen to point at".into());
+        }
+        let (x, y) = n.rect.center();
+        let kind = match action.as_str() {
+            "right_click" => "right_click",
+            "double_click" => "double_click",
+            _ => "move",
+        };
+        let mut args = a.clone();
+        args["action"] = json!(kind);
+        args["x"] = json!(x);
+        args["y"] = json!(y);
+        if let Some(o) = args.as_object_mut() {
+            o.remove("ref");
+            o.remove("window");
+        }
+        // the element was checked above: the click at its middle is not asked about again
+        return input_checked(ctx, &args, true);
+    }
+    let reads = matches!(action.as_str(), "read" | "get_text" | "text");
+    let stir = if reads {
+        Stir(Default::default())
+    } else {
+        Stir::watch(hwnd)
+    };
+    let u = ctx.uia()?;
+    let done = u.act(&el, &action, a)?;
+    if reads {
+        return Ok(Res::text(done));
+    }
+    let tail = after(ctx, hwnd, &el, &stir);
+    Ok(Res::text(format!("{done}{tail}")))
+}
+
+/// What `act type|keys` answers on a hidden desktop when the element would not take the focus.
+const NO_FOCUS: &str = "it would not take the focus, so nothing was typed (the keys would have gone to whatever has it). Try act action=set_value on it, or input action=click on it and then input action=type";
+
+/// `act action=type|keys ref=...`: the element is given the focus, then the text or keys go
+/// to it. On a hidden desktop they are posted to its window (no pointer or keyboard is used);
+/// on the owner's desktop the window comes to the front and real input types them. Checked as
+/// `input` is: each Enter / Space / newline on its own.
+fn act_keys(
+    ctx: &mut Ctx,
+    a: &Value,
+    action: &str,
+    hwnd: isize,
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> R {
+    let top = win::root_of(HWND(hwnd as *mut _));
+    let mut args = json!({ "action": action });
+    let list: Vec<String> = match action {
+        "type" => {
+            let t = a.get("text").and_then(Value::as_str).ok_or("give text")?;
+            args["text"] = json!(t);
+            Vec::new()
+        }
+        _ => {
+            let k = a.get("keys").cloned().ok_or("give keys")?;
+            args["keys"] = k.clone();
+            match k {
+                Value::String(s) => vec![s],
+                Value::Array(v) => v
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                _ => return Err("give keys".into()),
+            }
+        }
+    };
+    if crate::desktop::on_hidden() || crate::desktop::ghost() {
+        use crate::hinput;
+        // the focus where a page keeps its own (a browser's element); a classic control on a
+        // desktop nobody looks at takes no focus, and its own window gets the keys anyway.
+        // Keys posted to the window go wherever its focus is: only once it is seen on the
+        // element (as built a refused focus was ignored, and the text went to what had it: the
+        // address bar, a page's button)
+        let own = native_window(el);
+        if own.is_none() {
+            let u = ctx.uia()?;
+            let root = u.window(top)?;
+            if !u.take_focus(el, &root) {
+                return Err(NO_FOCUS.into());
+            }
+        }
+        let h = match own {
+            Some(h) => h,
+            None => hinput::key_target(top),
+        };
+        // keys posted to the element's own window press the element, wherever the focus is
+        let fixed = match own {
+            Some(_) => Some(ctx.uia()?.current(el)?),
+            None => None,
+        };
+        let done = match action {
+            "type" => {
+                let t = a.get("text").and_then(Value::as_str).unwrap_or("");
+                type_checked(ctx, top, t, fixed.as_ref(), &mut |piece| {
+                    hinput::type_text(h, piece)
+                })?;
+                format!("typed {} characters", t.chars().count())
+            }
+            _ => {
+                keys_checked(ctx, top, &list, fixed.as_ref(), &mut |k| {
+                    hinput::press_combo(h, k)?;
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(())
+                })?;
+                format!("pressed {}", list.join(", "))
+            }
+        };
+        // the keys were posted: the app's first event after them says it has taken them
+        let stir = Stir::watch(hwnd);
+        let tail = after(ctx, hwnd, el, &stir);
+        return Ok(Res::text(format!(
+            "{done} (posted to {}){tail}",
+            hwnd_hex(h.0 as isize)
+        )));
+    }
+    if !win::focus(top) {
+        return Err("couldn't bring its window to the front".into());
+    }
+    ctx.uia()?.act(el, "focus", a)?;
+    input(ctx, &args)
+}
+
+/// An element's own window (a classic control has one), None for one drawn inside another's.
+fn native_window(el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<HWND> {
+    // SAFETY: one current property read of a live element.
+    let h = unsafe { el.CurrentNativeWindowHandle() }.ok()?;
+    (!h.0.is_null()).then_some(h)
+}
+
+pub fn window(_ctx: &mut Ctx, a: &Value) -> R {
+    let (w, _) = resolve(a, "window")?;
+    let action = arg_str(a, "action").ok_or("give action")?;
+    let done = win::act(w.h(), action, a)?;
+    Ok(Res::text(format!("{}: {done}", w.line())))
+}
+
+use windows::Win32::UI::Accessibility::{
+    IUIAutomationElement, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId, UIA_TextControlTypeId,
+};
+
+/// Whether a control of this type is pressed when clicked (what a page's no-name or
+/// whole-paragraph "button" is): not a text box, a page, a list or a bar.
+fn pressable(ctype: i32) -> bool {
+    [
+        UIA_ButtonControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_SplitButtonControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_ImageControlTypeId,
+        UIA_CustomControlTypeId,
+        UIA_GroupControlTypeId,
+        UIA_TextControlTypeId,
+    ]
+    .iter()
+    .any(|t| t.0 == ctype)
+}
+
+/// Whether a control of this type takes typed text (Enter there may send its form).
+fn text_box(ctype: i32) -> bool {
+    ctype == UIA_EditControlTypeId.0
+        || ctype == UIA_ComboBoxControlTypeId.0
+        || ctype == UIA_DocumentControlTypeId.0
+}
+
+/// Whether a window is a browser's (Chromium's, Firefox's): there a page has a focus of its own.
+fn browser_window(top: HWND) -> bool {
+    win::is_chromium(top) || win::class_of(top) == "MozillaWindowClass"
+}
+
+/// Whether a window shows web content or a store, where a press of "Continue" or "OK" may
+/// spend at a checkout: a browser's page (an app built on one too) or a Store app's frame.
+fn web_or_store(top: HWND) -> bool {
+    browser_window(top)
+        || matches!(
+            win::class_of(top).as_str(),
+            "ApplicationFrameWindow" | "Windows.UI.Core.CoreWindow"
+        )
+}
+
+/// What clippy says of a browser's address bar it is asked to type into.
+pub(crate) const ADDRESS_BAR: &str = "that is the browser's address bar: clippy doesn't type into it (an address typed there - javascript: among them - runs in the page, signed in). Go to a page with web action=open url=<address>, which checks the address first";
+
+/// Whether an element is a browser's address bar: Chromium's omnibox (its class is the same
+/// in every language) or Firefox's URL bar.
+pub(crate) fn is_address_bar(el: &IUIAutomationElement) -> bool {
+    // SAFETY: two current property reads of a live element.
+    let (class, aid) = unsafe {
+        (
+            el.CurrentClassName()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            el.CurrentAutomationId()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+        )
+    };
+    class == "OmniboxViewViews" || matches!(aid.as_str(), "urlbar-input" | "urlbar")
+}
+
+/// The page's address in a browser window: the value of its page's Document, which the
+/// browser writes as it loads the page (the address bar's text is only what was typed there
+/// last, and an agent can set it to any site's name without going there). "" when there is
+/// none.
+fn address_of(ctx: &mut Ctx, top: HWND) -> String {
+    if !browser_window(top) {
+        return String::new();
+    }
+    let Ok(u) = ctx.uia() else {
+        return String::new();
+    };
+    let Ok(w) = u.window(top) else {
+        return String::new();
+    };
+    if firefox(top) {
+        // Firefox's own toolbars are a Document too (chrome://...): the page is the largest
+        // Document whose value is a web or file address
+        let docs = u
+            .find(
+                &w,
+                &private::scan(),
+                None,
+                Some(UIA_DocumentControlTypeId.0),
+                None,
+                None,
+                false,
+                64,
+            )
+            .unwrap_or_default();
+        let found: Vec<(String, i64)> = docs
+            .into_iter()
+            .filter_map(|d| {
+                let area = i64::from(d.rect.w().max(0)) * i64::from(d.rect.h().max(0));
+                d.value.map(|v| (v, area))
+            })
+            .collect();
+        return crate::gate::page_address(&found).unwrap_or_default();
+    }
+    u.page_doc(&w, win::page_rect(top))
+        .and_then(|d| d.value)
+        .unwrap_or_default()
+}
+
+fn firefox(top: HWND) -> bool {
+    win::class_of(top) == "MozillaWindowClass"
+}
+
+/// The site line of the owner's question: the page's host, or the browser's name when the page's
+/// address can't be read.
+fn site(top: HWND, url: &str) -> Option<String> {
+    crate::gate::site_line(url, firefox(top).then_some("Firefox"))
+}
+
+/// The form, search box or dialog an element is in (its nearest ancestor with that ARIA role:
+/// `true`), else the page it is in (`false`).
+fn form_of(u: &uia::Uia, el: &IUIAutomationElement) -> Option<(IUIAutomationElement, bool)> {
+    use windows::Win32::UI::Accessibility::{UIA_AriaRolePropertyId, UIA_ControlTypePropertyId};
+    // SAFETY: UIA calls on live elements, bounded by the timeouts the Uia set.
+    unsafe {
+        let walker = u.a.ControlViewWalker().ok()?;
+        let mut at = el.clone();
+        for _ in 0..40 {
+            let up = walker.GetParentElement(&at).ok()?;
+            let role = up
+                .GetCurrentPropertyValue(UIA_AriaRolePropertyId)
+                .ok()
+                .map(|v| v.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(role.as_str(), "form" | "search" | "dialog" | "alertdialog") {
+                return Some((up, true));
+            }
+            let ctype = up
+                .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+                .ok()
+                .and_then(|v| i32::try_from(&v).ok())
+                .unwrap_or(0);
+            if ctype == UIA_DocumentControlTypeId.0 {
+                return Some((up, false));
+            }
+            at = up;
+        }
+        None
+    }
+}
+
+/// The words under an element (names and values), as far as 2000 elements go: where an
+/// amount of money would show.
+fn text_under(u: &uia::Uia, el: &IUIAutomationElement) -> String {
+    use windows::Win32::UI::Accessibility::{TreeScope_Descendants, UIA_NamePropertyId};
+    let mut out = String::new();
+    // SAFETY: UIA calls on a live element, bounded by the timeouts the Uia set.
+    unsafe {
+        let Ok(c) = u.a.CreateTrueCondition() else {
+            return out;
+        };
+        let Ok(all) = el.FindAll(TreeScope_Descendants, &c) else {
+            return out;
+        };
+        for i in 0..all.Length().unwrap_or(0).min(2000) {
+            if let Ok(e) = all.GetElement(i)
+                && let Ok(v) = e.GetCurrentPropertyValue(UIA_NamePropertyId)
+            {
+                out.push_str(&v.to_string());
+                out.push('\n');
+            }
+            if out.len() > 200_000 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Ask the owner before a press of the control named `name` (of type `ctype`, element `el`
+/// when known) in window `top`, when it spends: a name that spends anywhere, or an ambiguous
+/// one / none / a paragraph on a checkout page with an amount in its form (gate.rs). Ok when
+/// it doesn't spend or they said yes.
+fn ask_if_spends(
+    ctx: &mut Ctx,
+    top: HWND,
+    el: Option<&IUIAutomationElement>,
+    name: &str,
+    ctype: i32,
+) -> Result<(), String> {
+    let title = win::text_of(top);
+    // the name a page gives a button (its aria-label) and the words it shows can differ: a
+    // button labelled "Show details" that shows "Place your order" is checked by both
+    let visible = match el {
+        Some(e) if shows_text(ctype) => visible_text(ctx.uia()?, e),
+        _ => String::new(),
+    };
+    let spending = if crate::gate::spends(name) {
+        Some(name.to_string())
+    } else if crate::gate::spends(&visible) {
+        Some(visible)
+    } else {
+        None
+    };
+    if let Some(shown) = spending {
+        let url = address_of(ctx, top);
+        let shown = crate::gate::as_shown(&shown);
+        return crate::gate::owner_yes(&shown, &title, site(top, &url).as_deref());
+    }
+    // "Continue", "OK", no name: a spend only in a page or a store, at its checkout
+    if !web_or_store(top) {
+        return Ok(());
+    }
+    let words = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let unclear = crate::gate::ambiguous(name)
+        || ((words.is_empty() || words.len() > 80) && pressable(ctype));
+    if !unclear {
+        return Ok(());
+    }
+    let url = address_of(ctx, top);
+    if !crate::gate::checkout_context(&title, &url) {
+        return Ok(());
+    }
+    let u = ctx.uia()?;
+    let root = match el.and_then(|e| form_of(u, e)) {
+        Some((f, _)) => f,
+        None => u.window(top)?,
+    };
+    let text = text_under(u, &root);
+    if crate::gate::spends_here(name, &title, &url, &text) {
+        let shown = if words.is_empty() {
+            "an unnamed button".to_string()
+        } else {
+            crate::util::clip(&words, 80)
+        };
+        return crate::gate::owner_yes(&shown, &title, site(top, &url).as_deref());
+    }
+    Ok(())
+}
+
+/// Whether a control of this type shows words of its own inside it (a button's text).
+fn shows_text(ctype: i32) -> bool {
+    [
+        UIA_ButtonControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_SplitButtonControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_CustomControlTypeId,
+    ]
+    .iter()
+    .any(|t| t.0 == ctype)
+}
+
+/// The words a control shows: the names of the text inside it (a dozen at most), "" when
+/// there are none or too many to be a button's.
+fn visible_text(u: &uia::Uia, el: &IUIAutomationElement) -> String {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{TreeScope_Descendants, UIA_ControlTypePropertyId};
+    let mut out: Vec<String> = Vec::new();
+    // SAFETY: UIA calls on a live element, bounded by the timeouts the Uia set.
+    unsafe {
+        let Ok(c) = u.a.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TextControlTypeId.0),
+        ) else {
+            return String::new();
+        };
+        let Ok(all) = el.FindAll(TreeScope_Descendants, &c) else {
+            return String::new();
+        };
+        let n = all.Length().unwrap_or(0);
+        if n > 12 {
+            return String::new();
+        }
+        for i in 0..n {
+            if let Ok(e) = all.GetElement(i)
+                && let Ok(name) = e.CurrentName()
+            {
+                let s = name.to_string();
+                if !s.trim().is_empty() {
+                    out.push(s.trim().to_string());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        // a web page's button keeps its words to itself (Chromium shows none of a button's text
+        // as elements): the page's own text where the button is
+        out.extend(page_text_of(u, el));
+    }
+    let joined = out.join(" ");
+    if joined.chars().count() > 200 {
+        String::new()
+    } else {
+        joined
+    }
+}
+
+/// The text a web page shows inside element `el` (its text content as drawn, whatever its
+/// accessible name says), read through the page document's text pattern. None off a page.
+fn page_text_of(u: &uia::Uia, el: &IUIAutomationElement) -> Option<String> {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, UIA_DocumentControlTypeId, UIA_TextPatternId,
+    };
+    // SAFETY: UIA calls on live elements, bounded by the timeouts the Uia set.
+    unsafe {
+        let walker = u.a.ControlViewWalker().ok()?;
+        let mut at = walker.GetParentElement(el).ok()?;
+        for _ in 0..40 {
+            if at.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
+                let tp: IUIAutomationTextPattern =
+                    at.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+                let text = tp.RangeFromChild(el).ok()?.GetText(201).ok()?.to_string();
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                return (!text.is_empty()).then_some(text);
+            }
+            at = walker.GetParentElement(&at).ok()?;
+        }
+    }
+    None
+}
+
+/// The elements of window `top`'s own tree at a screen point, smallest first (three at most):
+/// what a click there presses in a ghost app's window, which is click-through (the system's
+/// look at the point answers with the OWNER's window under it).
+fn hit_in_window(u: &uia::Uia, top: HWND, x: i32, y: i32) -> Vec<uia::Node> {
+    let Ok(root) = u.window(top) else {
+        return Vec::new();
+    };
+    let p = private::Private::default();
+    let mut hits: Vec<uia::Node> = u
+        .find(&root, &p, None, None, None, None, false, usize::MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| !n.rect.empty() && n.rect.contains(x, y))
+        .collect();
+    hits.sort_by_key(|n| i64::from(n.rect.w()) * i64::from(n.rect.h()));
+    hits.truncate(3);
+    hits
+}
+
+/// A click at a point that lands on something that spends the owner's money (the element
+/// there, or the button it is the label of): their yes first (gate.rs).
+fn spend_check_at(ctx: &mut Ctx, top: HWND, x: i32, y: i32) -> Result<(), String> {
+    let ghost = crate::desktop::ghost();
+    let mut near: Vec<_> = if ghost {
+        hit_in_window(ctx.uia()?, top, x, y)
+    } else {
+        ctx.uia()?.at_point(x, y).into_iter().take(3).collect()
+    };
+    // a browser hit-tests in its page's own process and answers a look at a point with the
+    // page itself until that answer is in (a drag's far end came back as the page right after
+    // its near end was looked at): asked again a few times (up to 320 ms) while it says the page
+    let page = |n: &Vec<uia::Node>| {
+        n.first()
+            .is_some_and(|f| f.ctype == UIA_DocumentControlTypeId.0)
+    };
+    if !ghost && page(&near) && browser_window(top) {
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(80));
+            near = ctx.uia()?.at_point(x, y).into_iter().take(3).collect();
+            if !page(&near) {
+                break;
+            }
+        }
+        if page(&near) {
+            // still the page: a button that spends whose place holds the point (or that has
+            // no place to tell by) is what the click may press
+            let u = ctx.uia()?;
+            let w = u.window(top)?;
+            let spend = u
+                .find(
+                    &w,
+                    &private::Private::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    usize::MAX,
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .find(|b| {
+                    pressable(b.ctype)
+                        && b.ctype != UIA_TextControlTypeId.0
+                        && crate::gate::spends(&b.name)
+                        && (b.rect.empty() || b.rect.contains(x, y))
+                });
+            if let Some(b) = spend {
+                return ask_if_spends(ctx, top, Some(&b.el), &b.name.clone(), b.ctype);
+            }
+            return Ok(());
+        }
+    }
+    if let Some(n) = near.iter().find(|n| crate::gate::spends(&n.name)) {
+        return ask_if_spends(ctx, top, Some(&n.el), &n.name.clone(), n.ctype);
+    }
+    // the nearest control that is pressed, for the names that spend only at a checkout
+    if let Some(n) = near
+        .iter()
+        .find(|n| pressable(n.ctype) && n.ctype != UIA_TextControlTypeId.0)
+    {
+        return ask_if_spends(ctx, top, Some(&n.el), &n.name.clone(), n.ctype);
+    }
+    Ok(())
+}
+
+/// What a key or typed character does to what has the focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Press {
+    /// Enter: presses a button, sends a text box's form.
+    Enter,
+    /// Space: presses a button; in a text box it is only a space.
+    Space,
+}
+
+/// The focus of window `top` now: in a browser the page's own focus (it keeps one whether or
+/// not its window is in front), waited for up to `wait` (a browser builds its page's tree at
+/// a process's first look); on the owner's desktop the system's focus too.
+fn focus_now(ctx: &mut Ctx, top: HWND, wait: Duration) -> Result<Option<uia::Node>, String> {
+    let u = ctx.uia()?;
+    let win_el = u.window(top).ok();
+    let until = std::time::Instant::now() + wait;
+    let mut focus = None;
+    while let Some(w) = &win_el {
+        focus = u.focused_in(w);
+        if focus.is_some() || std::time::Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if focus.is_none() && !crate::desktop::on_hidden() {
+        focus = u.focused();
+    }
+    if focus.is_none() && !browser_window(top) {
+        // a classic window's focus inside its thread (a desktop nobody looks at reports none
+        // through UI Automation): the control the keys go to
+        let k = crate::hinput::key_target(top);
+        if k != top {
+            // SAFETY: a UIA call bounded by its timeouts.
+            focus = unsafe { u.a.ElementFromHandle(k) }
+                .ok()
+                .and_then(|e| u.current(&e).ok());
+        }
+    }
+    Ok(focus)
+}
+
+/// Enter or Space while the focus of window `top` is on something that spends the owner's
+/// money (gate.rs). Enter in a text box sends its form: asked about when the form (or, with no
+/// form, the page) has a button that spends, a search box's form too. With no focus to be
+/// read in a browser, the page's buttons are what a key could press: asked about when one
+/// spends.
+pub(crate) fn spend_check_focus(ctx: &mut Ctx, top: HWND, enter: bool) -> Result<(), String> {
+    spend_check_key(
+        ctx,
+        top,
+        if enter { Press::Enter } else { Press::Space },
+        None,
+    )
+    .map(|_| ())
+}
+
+/// [`spend_check_focus`] for one key, with the focus `known` when the caller has read it.
+/// Returns the focus it checked (the caller's next key may need to see it change).
+fn spend_check_key(
+    ctx: &mut Ctx,
+    top: HWND,
+    key: Press,
+    known: Option<uia::Node>,
+) -> Result<Option<uia::Node>, String> {
+    let focus = match known {
+        Some(n) => Some(n),
+        None => focus_now(ctx, top, Duration::from_millis(2000))?,
+    };
+    let title = win::text_of(top);
+    let Some(n) = focus else {
+        if browser_window(top) {
+            let u = ctx.uia()?;
+            let w = u.window(top)?;
+            if let Some(b) = u
+                .press_names(&w)
+                .into_iter()
+                .find(|b| crate::gate::spends(b))
+            {
+                let url = address_of(ctx, top);
+                crate::gate::owner_yes(&b, &title, site(top, &url).as_deref())?;
+            }
+        }
+        return Ok(None);
+    };
+    if text_box(n.ctype) {
+        if is_address_bar(&n.el) {
+            // what is typed there goes to the address it names (a javascript: one runs in the
+            // page): never sent from here, and nothing on the page is what Enter presses
+            return match key {
+                Press::Enter => Err(ADDRESS_BAR.into()),
+                Press::Space => Ok(Some(n)),
+            };
+        }
+        if key == Press::Space {
+            return Ok(Some(n));
+        }
+        // Enter in a box sends its form: the form's buttons are what it presses
+        let u = ctx.uia()?;
+        let found = form_of(u, &n.el);
+        let form = found
+            .as_ref()
+            .filter(|(_, real)| *real)
+            .map(|(f, _)| f.clone());
+        let search = !crate::gate::box_submits(&n.name);
+        // a search box in no form of its own sends a search, whatever else the page shows
+        if search && form.is_none() {
+            return Ok(Some(n));
+        }
+        let scope = match (&form, &found) {
+            (Some(f), _) => f.clone(),
+            (None, Some((page, _))) => page.clone(),
+            (None, None) => u.window(top)?,
+        };
+        let names = u.press_names(&scope);
+        let in_form = form.is_some();
+        // a search box in a form of its own sends a search
+        if search && !names.iter().any(|b| crate::gate::spends(b)) {
+            return Ok(Some(n));
+        }
+        if let Some(b) = names.iter().find(|b| crate::gate::spends(b)) {
+            let url = address_of(ctx, top);
+            crate::gate::owner_yes(b, &title, site(top, &url).as_deref())?;
+            return Ok(Some(n));
+        }
+        // a form's ambiguous button ("Continue", "Submit") at a checkout with an amount
+        if in_form && let Some(b) = names.iter().find(|b| crate::gate::ambiguous(b)) {
+            let url = address_of(ctx, top);
+            let u = ctx.uia()?;
+            let text = form.as_ref().map(|f| text_under(u, f)).unwrap_or_default();
+            if crate::gate::spends_here(b, &title, &url, &text) {
+                crate::gate::owner_yes(b, &title, site(top, &url).as_deref())?;
+            }
+        }
+        return Ok(Some(n));
+    }
+    ask_if_spends(ctx, top, Some(&n.el), &n.name.clone(), n.ctype)?;
+    Ok(Some(n))
+}
+
+/// Keys that move the focus: after one, the next Enter / Space waits for the focus to move.
+fn moves_focus(combo: &str) -> bool {
+    let k = combo
+        .rsplit('+')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "tab"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "pgup"
+            | "pgdn"
+            | "f6"
+            | "escape"
+            | "esc"
+    )
+}
+
+/// The focus after a key that moves it: read until it is no longer on `before` (up to 400 ms:
+/// a key that moved nothing leaves it where it was).
+fn focus_after_move(
+    ctx: &mut Ctx,
+    top: HWND,
+    before: Option<&uia::Node>,
+) -> Result<Option<uia::Node>, String> {
+    let until = std::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        let now = focus_now(ctx, top, Duration::ZERO)?;
+        let moved = match (&now, before) {
+            (Some(n), Some(b)) => n.rid != b.rid,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if moved || std::time::Instant::now() >= until {
+            return Ok(now);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// Press `list` one key at a time with `press`, each Enter / Space checked against the focus it
+/// lands on as it is pressed (gate.rs): the keys before it have gone through by then.
+fn keys_checked(
+    ctx: &mut Ctx,
+    top: HWND,
+    list: &[String],
+    fixed: Option<&uia::Node>,
+    press: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut last: Option<uia::Node> = None;
+    let mut moved = true;
+    for (i, k) in list.iter().enumerate() {
+        // Alt+letter presses the control whose access key it is, wherever the focus is
+        if let Some(letter) = crate::gate::access_key_letter(k)
+            && web_or_store(top)
+        {
+            let u = ctx.uia()?;
+            let w = u.window(top)?;
+            if let Some(b) = crate::gate::access_key_spends(letter, &u.access_keys(&w)) {
+                let url = address_of(ctx, top);
+                crate::gate::owner_yes(&b, &win::text_of(top), site(top, &url).as_deref())?;
+            }
+        }
+        if crate::gate::key_presses(k) {
+            let key = if crate::gate::key_enters(k) {
+                Press::Enter
+            } else {
+                Press::Space
+            };
+            let focus = if let Some(f) = fixed {
+                Some(f.clone())
+            } else if i == 0 {
+                None
+            } else if moved {
+                focus_after_move(ctx, top, last.as_ref())?
+            } else {
+                focus_now(ctx, top, Duration::ZERO)?
+            };
+            last = spend_check_key(ctx, top, key, focus)?;
+        } else if moves_focus(k) && fixed.is_none() {
+            // where the focus is before the key moves it: the next check waits for it to leave
+            last = focus_now(ctx, top, Duration::ZERO)?;
+        }
+        press(k)?;
+        moved = moves_focus(k);
+    }
+    Ok(())
+}
+
+/// Type `text` with `typ`, piece by piece: before each newline the focus is checked as an
+/// Enter, before a space as a Space when the focus is no text box (a space presses a button),
+/// and a tab moves the focus, so what follows it is checked anew (gate.rs).
+fn type_checked(
+    ctx: &mut Ctx,
+    top: HWND,
+    text: &str,
+    fixed: Option<&uia::Node>,
+    typ: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if !text.contains(['\n', ' ', '\t']) {
+        return typ(text);
+    }
+    // where the focus is: re-read after a tab or a newline (never, when the keys go to one
+    // element's own window: it is what they press)
+    let mut focus: Option<uia::Node> = fixed.cloned();
+    let mut fresh = fixed.is_some();
+    let mut after_tab = false;
+    let mut piece = String::new();
+    for c in text.chars() {
+        let press = match c {
+            '\n' => Some(Press::Enter),
+            ' ' if !fresh || focus.as_ref().is_none_or(|n| !text_box(n.ctype)) => {
+                Some(Press::Space)
+            }
+            _ => None,
+        };
+        if let Some(key) = press {
+            if !piece.is_empty() {
+                typ(&piece)?;
+                piece.clear();
+            }
+            let now = if fresh {
+                focus.clone()
+            } else if after_tab {
+                focus_after_move(ctx, top, focus.as_ref())?
+            } else {
+                None
+            };
+            focus = spend_check_key(ctx, top, key, now)?;
+            fresh = true;
+            after_tab = false;
+        }
+        if c == '\t' && !fresh && fixed.is_none() {
+            // where the focus is before the tab moves it
+            if !piece.is_empty() {
+                typ(&piece)?;
+                piece.clear();
+            }
+            focus = focus_now(ctx, top, Duration::ZERO)?;
+        }
+        piece.push(c);
+        if matches!(c, '\t' | '\n') {
+            typ(&piece)?;
+            piece.clear();
+            fresh = fixed.is_some();
+            after_tab = c == '\t' && fixed.is_none();
+        }
+    }
+    if !piece.is_empty() {
+        typ(&piece)?;
+    }
+    Ok(())
+}
+
+fn point(ctx: &mut Ctx, a: &Value, kx: &str, ky: &str) -> Result<Option<(i32, i32)>, String> {
+    let (Some(x), Some(y)) = (arg_f64(a, kx), arg_f64(a, ky)) else {
+        return Ok(None);
+    };
+    if arg_bool(a, "from_image").unwrap_or(false) {
+        let s = ctx.shot.ok_or("from_image: take a screenshot first")?;
+        return Ok(Some((
+            s.origin.0 + (x / s.k).round() as i32,
+            s.origin.1 + (y / s.k).round() as i32,
+        )));
+    }
+    Ok(Some((x.round() as i32, y.round() as i32)))
+}
+
+pub fn input(ctx: &mut Ctx, a: &Value) -> R {
+    input_checked(ctx, a, false)
+}
+
+/// The text box that has the focus of window `top`, refused when it is a browser's address bar
+/// (what is typed there goes to the address it names).
+fn refuse_address_bar(ctx: &mut Ctx, top: HWND) -> Result<(), String> {
+    if !browser_window(top) {
+        return Ok(());
+    }
+    if let Some(f) = focus_now(ctx, top, Duration::ZERO)?
+        && is_address_bar(&f.el)
+    {
+        return Err(ADDRESS_BAR.into());
+    }
+    Ok(())
+}
+
+/// [`input`]; `checked`: the element a click lands on was already spend-checked by the caller
+/// (`act`), so the click is not asked about again.
+fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
+    if crate::desktop::on_hidden() || crate::desktop::ghost() {
+        return input_hidden(ctx, a, checked);
+    }
+    let action = arg_str(a, "action")
+        .ok_or("give action")?
+        .to_ascii_lowercase();
+    if win::session_locked() {
+        return Err(format!(
+            "the session is {}: no input reaches the desktop",
+            win::session_state()
+        ));
+    }
+    if win::attention() == "fullscreen game" && !arg_bool(a, "force").unwrap_or(false) {
+        return Err("a fullscreen game is in front (the owner may be playing): not sent. Pass force if they asked for it".into());
+    }
+    let p = private::scan();
+    let check_at = |x: i32, y: i32| -> Result<(), String> {
+        if !crate::input::on_screen(x, y) {
+            return Err(format!("{x},{y} is off every monitor"));
+        }
+        let h = win::window_at(x, y);
+        if p.has(win::pid_of(h)) {
+            return Err(format!(
+                "that point is on a private window ({}): never clicked",
+                brand().private_kind()
+            ));
+        }
+        if win::is_own_prompt(h) {
+            return Err("that is clippy's question to the owner: theirs to answer".into());
+        }
+        Ok(())
+    };
+    let check_front = || -> Result<(), String> {
+        let fg = win::root_of(HWND(win::foreground() as *mut _));
+        if p.has(win::pid_of(fg)) {
+            return Err(format!(
+                "a private window ({}) is in front: nothing is typed into it",
+                brand().private_kind()
+            ));
+        }
+        if win::is_own_prompt(fg) {
+            return Err("clippy's question to the owner is in front: theirs to answer".into());
+        }
+        Ok(())
+    };
+    if matches!(action.as_str(), "type" | "keys")
+        && let Some(wv) = window_arg(a)
+    {
+        let w = win::resolve(wv, &p)?;
+        if !win::focus(w.h()) {
+            return Err(format!("couldn't bring {} to the front", w.line()));
+        }
+    }
+    let restore = arg_bool(a, "restore_pointer").unwrap_or(true);
+    let here = win::cursor();
+    let target = if let Some(r) = arg_str(a, "ref") {
+        let e = ctx
+            .refs
+            .get(r)
+            .cloned()
+            .ok_or_else(|| format!("unknown ref {r}"))?;
+        let u = ctx.uia()?;
+        let el = u.resolve(&e)?;
+        let n = u.current(&el)?;
+        if n.rect.empty() {
+            return Err("that element has no place on screen".into());
+        }
+        Some(n.rect.center())
+    } else {
+        point(ctx, a, "x", "y")?
+    };
+    let done = match action.as_str() {
+        "click" | "double_click" | "right_click" | "middle_click" => {
+            let (x, y) = target.ok_or("give x and y (or ref)")?;
+            check_at(x, y)?;
+            let (button, count) = match action.as_str() {
+                "double_click" => ("left", 2),
+                "right_click" => ("right", 1),
+                "middle_click" => ("middle", 1),
+                _ => ("left", 1),
+            };
+            if button == "left" && !checked {
+                spend_check_at(ctx, win::window_at(x, y), x, y)?;
+            }
+            crate::input::click(x, y, button, count)?;
+            // a right-click opens a menu where the pointer is: leave it there
+            if restore && action != "right_click" {
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = crate::input::move_to(here.0, here.1);
+            }
+            format!("{action} at {x},{y}")
+        }
+        "move" | "hover" => {
+            let (x, y) = target.ok_or("give x and y (or ref)")?;
+            check_at(x, y)?;
+            crate::input::move_to(x, y)?;
+            format!("pointer at {x},{y}")
+        }
+        "drag" => {
+            let from = target.ok_or("give x and y (or ref) to start from")?;
+            let to = point(ctx, a, "to_x", "to_y")?.ok_or("give to_x and to_y")?;
+            check_at(from.0, from.1)?;
+            check_at(to.0, to.1)?;
+            // a drag that starts or ends on a button is a click on it
+            spend_check_at(ctx, win::window_at(from.0, from.1), from.0, from.1)?;
+            spend_check_at(ctx, win::window_at(to.0, to.1), to.0, to.1)?;
+            crate::input::drag(from, to, "left")?;
+            format!("dragged {},{} to {},{}", from.0, from.1, to.0, to.1)
+        }
+        "scroll" => {
+            let (x, y) = target.unwrap_or(here);
+            check_at(x, y)?;
+            let dy = arg_i64(a, "dy").unwrap_or(0) as i32;
+            let dx = arg_i64(a, "dx").unwrap_or(0) as i32;
+            if dy == 0 && dx == 0 {
+                return Err("give dy (up +, down -) or dx".into());
+            }
+            crate::input::scroll(x, y, dy, dx)?;
+            if restore {
+                let _ = crate::input::move_to(here.0, here.1);
+            }
+            format!("scrolled {dy} notches at {x},{y}")
+        }
+        "type" => {
+            check_front()?;
+            let t = a.get("text").and_then(Value::as_str).ok_or("give text")?;
+            let top = win::root_of(HWND(win::foreground() as *mut _));
+            refuse_address_bar(ctx, top)?;
+            type_checked(ctx, top, t, None, &mut |piece| {
+                crate::input::type_text(piece)
+            })?;
+            format!("typed {} characters", t.chars().count())
+        }
+        "keys" => {
+            check_front()?;
+            let list: Vec<String> = match a.get("keys") {
+                Some(Value::String(s)) => vec![s.clone()],
+                Some(Value::Array(v)) => v
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                _ => return Err("give keys".into()),
+            };
+            let top = win::root_of(HWND(win::foreground() as *mut _));
+            refuse_address_bar(ctx, top)?;
+            let mut first = true;
+            keys_checked(ctx, top, &list, None, &mut |k| {
+                if !first {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                first = false;
+                crate::input::press_combo(k)
+            })?;
+            format!("pressed {}", list.join(", "))
+        }
+        o => {
+            return Err(format!(
+                "input action {o:?}: click, double_click, right_click, middle_click, move, drag, scroll, type or keys"
+            ));
+        }
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let fg = win::root_of(HWND(win::foreground() as *mut _)).0 as isize;
+    let wins = win::list(true, &p);
+    let front = wins
+        .iter()
+        .find(|w| w.hwnd == fg)
+        .map(Win::line)
+        .unwrap_or_else(|| "(desktop)".into());
+    Ok(Res::text(format!("{done}\nin front: {front}")))
+}
+
+/// `input` on a hidden desktop: messages posted to the window under the point (hinput.rs).
+fn input_hidden(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
+    use crate::hinput;
+    let action = arg_str(a, "action")
+        .ok_or("give action")?
+        .to_ascii_lowercase();
+    let p = private::scan();
+    let target = if let Some(r) = arg_str(a, "ref") {
+        let e = ctx
+            .refs
+            .get(r)
+            .cloned()
+            .ok_or_else(|| format!("unknown ref {r}"))?;
+        let u = ctx.uia()?;
+        let el = u.resolve(&e)?;
+        let n = u.current(&el)?;
+        if n.rect.empty() {
+            return Err("that element has no place on screen".into());
+        }
+        Some(n.rect.center())
+    } else {
+        point(ctx, a, "x", "y")?
+    };
+    let ghost = crate::desktop::ghost();
+    let at = |x: i32, y: i32| -> Result<HWND, String> {
+        if ghost {
+            // a ghost window is click-through: the window under a point is the OWNER's.
+            // The window named, else the frontmost ghost window the point is in
+            let top = match window_arg(a) {
+                Some(wv) => win::resolve(wv, &p)?,
+                None => win::list(true, &p)
+                    .into_iter()
+                    .find(|w| !w.minimized && !w.private && w.rect.contains(x, y))
+                    .ok_or_else(|| format!("no ghost app's window at {x},{y}"))?,
+            };
+            let h = hinput::window_in(top.h(), x, y);
+            if p.has(win::pid_of(h)) || p.has(win::pid_of(top.h())) {
+                return Err(format!(
+                    "that point is on a private window ({}): never clicked",
+                    brand().private_kind()
+                ));
+            }
+            return Ok(h);
+        }
+        let h = hinput::window_at(x, y)
+            .ok_or_else(|| format!("no window at {x},{y} on this desktop"))?;
+        if p.has(win::pid_of(h)) {
+            return Err(format!(
+                "that point is on a private window ({}): never clicked",
+                brand().private_kind()
+            ));
+        }
+        Ok(h)
+    };
+    // type / keys: the window named, else the one in front on this desktop
+    let keys_to = |a: &Value| -> Result<HWND, String> {
+        let top = if let Some(wv) = window_arg(a) {
+            win::resolve(wv, &p)?.h()
+        } else if ghost {
+            // what is in front is the owner's own window: never typed into from here
+            return Err(
+                "give window (a ghost app is never in front: apps desktop=ghost lists its windows)"
+                    .into(),
+            );
+        } else {
+            // the system's foreground window belongs to the input desktop (the owner's), never
+            // to this one: the front window is the one this desktop shows on top
+            win::front_here(&win::list(true, &p))
+                .ok_or("nothing is in front on this desktop: give window")?
+                .h()
+        };
+        if p.has(win::pid_of(top)) {
+            return Err(format!(
+                "a private window ({}): nothing is typed into it",
+                brand().private_kind()
+            ));
+        }
+        Ok(hinput::key_target(top))
+    };
+    let done = match action.as_str() {
+        "click" | "double_click" | "right_click" | "middle_click" => {
+            let (x, y) = target.ok_or("give x and y (or ref)")?;
+            let h = at(x, y)?;
+            let (b, n) = match action.as_str() {
+                "double_click" => ("left", 2),
+                "right_click" => ("right", 1),
+                "middle_click" => ("middle", 1),
+                _ => ("left", 1),
+            };
+            if b == "left" && !checked {
+                spend_check_at(ctx, win::root_of(h), x, y)?;
+            }
+            hinput::click(h, x, y, b, n)?;
+            format!("{action} at {x},{y} (posted to {})", hwnd_hex(h.0 as isize))
+        }
+        "move" | "hover" => {
+            let (x, y) = target.ok_or("give x and y (or ref)")?;
+            hinput::hover(at(x, y)?, x, y)?;
+            format!("pointer message at {x},{y}")
+        }
+        "drag" => {
+            let from = target.ok_or("give x and y (or ref) to start from")?;
+            let to = point(ctx, a, "to_x", "to_y")?.ok_or("give to_x and to_y")?;
+            let h = at(from.0, from.1)?;
+            let h2 = at(to.0, to.1)?;
+            // a drag that starts or ends on a button is a click on it
+            spend_check_at(ctx, win::root_of(h), from.0, from.1)?;
+            spend_check_at(ctx, win::root_of(h2), to.0, to.1)?;
+            hinput::drag(h, from, to)?;
+            format!("dragged {},{} to {},{}", from.0, from.1, to.0, to.1)
+        }
+        "scroll" => {
+            let (x, y) = target.ok_or("give x and y (or ref)")?;
+            let dy = arg_i64(a, "dy").unwrap_or(0) as i32;
+            let dx = arg_i64(a, "dx").unwrap_or(0) as i32;
+            if dy == 0 && dx == 0 {
+                return Err("give dy (up +, down -) or dx".into());
+            }
+            hinput::scroll(at(x, y)?, x, y, dy, dx)?;
+            format!("scrolled {dy} notches at {x},{y}")
+        }
+        "type" => {
+            let t = a.get("text").and_then(Value::as_str).ok_or("give text")?;
+            let h = keys_to(a)?;
+            refuse_address_bar(ctx, win::root_of(h))?;
+            type_checked(ctx, win::root_of(h), t, None, &mut |piece| {
+                hinput::type_text(h, piece)
+            })?;
+            format!("typed {} characters", t.chars().count())
+        }
+        "keys" => {
+            let list: Vec<String> = match a.get("keys") {
+                Some(Value::String(s)) => vec![s.clone()],
+                Some(Value::Array(v)) => v
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                _ => return Err("give keys".into()),
+            };
+            let h = keys_to(a)?;
+            refuse_address_bar(ctx, win::root_of(h))?;
+            keys_checked(ctx, win::root_of(h), &list, None, &mut |k| {
+                hinput::press_combo(h, k)?;
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(())
+            })?;
+            format!("pressed {}", list.join(", "))
+        }
+        o => {
+            return Err(format!(
+                "input action {o:?}: click, double_click, right_click, middle_click, move, drag, scroll, type or keys"
+            ));
+        }
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    Ok(Res::text(format!(
+        "{done}\n{}: messages only, the owner's pointer and keys untouched",
+        if ghost { "ghost app" } else { "hidden desktop" }
+    )))
+}
+
+pub fn clipboard(_ctx: &mut Ctx, a: &Value) -> R {
+    match arg_str(a, "action").unwrap_or("read") {
+        "read" => {
+            let p = private::scan();
+            let max = arg_i64(a, "max_chars").unwrap_or(20000).clamp(1, 1_000_000) as usize;
+            Ok(Res::text(crate::clip::read(&p, max)?.to_string()))
+        }
+        "write" => {
+            let t = a.get("text").and_then(Value::as_str).ok_or("give text")?;
+            crate::clip::write(t)?;
+            Ok(Res::text(format!(
+                "clipboard now holds {} characters",
+                t.chars().count()
+            )))
+        }
+        o => Err(format!("clipboard action {o:?}: read or write")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::TestWindow;
+
+    /// After an act the new state is read at the app's first event, not after a fixed 120 ms:
+    /// a window renamed while the act waits ends the wait at once; with nothing happening the
+    /// wait ends at its ceiling.
+    #[test]
+    fn an_act_reads_the_new_state_at_the_apps_first_event() {
+        if !crate::live_test::live_desktop("an_act_reads_the_new_state_at_the_apps_first_event") {
+            return;
+        }
+        let _one = crate::live_test::serial();
+        crate::util::process_setup();
+        const D: &str = "clippy-core-stir";
+        let tw = TestWindow::open("clippy stir window", Some(D), 100);
+        let main = tw.main;
+        let (early, quiet) = std::thread::spawn(move || {
+            let d = crate::desktop::Desk::open(D).expect("the test's desktop");
+            d.enter().expect("on the test's desktop");
+            let stir = Stir::watch(main);
+            assert!(!stir.0.is_invalid(), "no hook");
+            let poke = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let t = crate::util::wide("clippy stir window, renamed");
+                // SAFETY: a title set on the test's own window.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                        HWND(main as *mut _),
+                        windows::core::PCWSTR(t.as_ptr()),
+                    );
+                }
+            });
+            let early = stir.wait(Duration::from_secs(2));
+            poke.join().unwrap();
+            drop(stir);
+            let stir = Stir::watch(main);
+            let quiet = stir.wait(Duration::from_millis(60));
+            (early, quiet)
+        })
+        .join()
+        .unwrap();
+        assert!(
+            early < Duration::from_millis(500),
+            "the event did not end the wait: {early:?}"
+        );
+        assert!(
+            quiet <= Duration::from_millis(250),
+            "the ceiling was not kept: {quiet:?}"
+        );
+        // through the tool: the check box's new state is read, and the owner's foreground
+        // window is not named as what is in front of a hidden desktop
+        let mut ctx = Ctx::new(false);
+        let r = crate::tools::call(
+            &mut ctx,
+            "act",
+            json!({"window": hwnd_hex(main), "name": "Check this", "action": "toggle", "desktop": D}),
+        );
+        let t = text_of(&r);
+        assert!(
+            !r.error && t.contains("now:") && t.contains("toggle:on"),
+            "{t}"
+        );
+        assert!(!t.contains("in front:"), "{t}");
+    }
+}

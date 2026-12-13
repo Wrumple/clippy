@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+# Small debug info: quicker links, and a backtrace still names the line.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+# A panic unwinds: a tool that panics answers that one call with an error and the server
+# keeps running.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
