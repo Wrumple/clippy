@@ -19,6 +19,15 @@ pointer and your keyboard stay yours while it works.
 It is one 2.8 MB Rust program. No account, no cloud, no telemetry.
 
 <p align="center">
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#what-you-can-ask-for"><b>Examples</b></a> ·
+  <a href="#tools"><b>Tools</b></a> ·
+  <a href="#posting-mail-and-your-own-browser"><b>Posting and mail</b></a> ·
+  <a href="#safety-what-it-does-and-where-it-stops"><b>Safety</b></a> ·
+  <a href="#faq"><b>FAQ</b></a>
+</p>
+
+<p align="center">
   <img src="assets/demo.gif" width="860" alt="A terminal runs clippy commands: launch Character Map on a hidden desktop, read its controls as text, select a font and toggle a checkbox by ref, take a marked picture, stop the app. The app never appears on the user's screen.">
 </p>
 
@@ -44,15 +53,64 @@ Nothing appears on your screen. The agent answers anyway.
 Most desktop tools for agents take a screenshot, guess a pixel and move your mouse. That is slow,
 costs a lot of tokens, breaks when a window is covered, and you cannot use your PC meanwhile.
 
-| What you get | How |
-|---|---|
-| **Out of your way** | Apps run on a hidden desktop. Your pointer and keyboard are never used, and your screen shows only what needs you: the Yes / No box before a purchase, or clippy's browser when a site wants you to sign in. |
-| **Text first** | A window is read as its accessibility tree: names, values and a ref for every control. A whole dialog costs a few hundred tokens. Pictures and OCR are there for when the look matters. |
-| **Acts without the pointer** | `act` presses, types, toggles, selects and scrolls through UI Automation. It works on covered and minimized windows and answers in milliseconds. |
-| **The web as text** | `web` drives a browser of clippy's own and reads pages as text with refs to click and fill. You sign in to a site yourself; the agent never sees the password. |
-| **Private stays private** | Password managers, a browser on your own profile and apps you list as private are never read and are blacked out of every picture and recording. Password fields are never read. |
-| **Asks before spending or posting** | A press that buys, posts, sends or uploads puts a Yes / No box on your screen first, with what is about to go out. Only your own click answers Yes. |
-| **Small** | One 2.8 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install. |
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/icons/hidden.svg" width="44" alt=""><br>
+<b>Out of your way</b><br>
+Apps run on a hidden desktop. Your pointer and keyboard are never used. Your screen shows only
+what needs you: a Yes / No box, or a site that wants you to sign in.
+</td>
+<td width="50%" valign="top">
+<img src="assets/icons/text.svg" width="44" alt=""><br>
+<b>Text first</b><br>
+A window is read as its accessibility tree: names, values and a ref for every control. A whole
+dialog costs a few hundred tokens. Pictures and OCR are there when the look matters.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/icons/act.svg" width="44" alt=""><br>
+<b>Acts without the pointer</b><br>
+<code>act</code> presses, types, toggles, selects and scrolls through UI Automation. It works on
+covered and minimized windows and answers in milliseconds.
+</td>
+<td width="50%" valign="top">
+<img src="assets/icons/apps.svg" width="44" alt=""><br>
+<b>Any app</b><br>
+Win32, WinForms, WPF, WinUI, Electron and browsers are read as controls. Apps that draw
+everything themselves, such as games and canvases, are read with OCR and pictures.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/icons/web.svg" width="44" alt=""><br>
+<b>The web as text</b><br>
+<code>web</code> drives a browser of clippy's own and reads pages as text with refs to click and
+fill. You sign in to a site yourself; the agent never sees the password.
+</td>
+<td width="50%" valign="top">
+<img src="assets/icons/asks.svg" width="44" alt=""><br>
+<b>Asks before spending or posting</b><br>
+A press that buys, posts, sends or uploads puts a Yes / No box on your screen first, with what
+is about to go out. Only your own click answers Yes.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/icons/private.svg" width="44" alt=""><br>
+<b>Private stays private</b><br>
+Password managers, a browser on your own profile and apps you list as private are never read,
+and are blacked out of every picture and recording. Password fields are never read.
+</td>
+<td width="50%" valign="top">
+<img src="assets/icons/small.svg" width="44" alt=""><br>
+<b>Small</b><br>
+One 2.8 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install, no
+account, nothing sent anywhere.
+</td>
+</tr>
+</table>
 
 ## What you can ask for
 
@@ -228,7 +286,7 @@ private apps can never be lent.
 - Your tabs and windows are yours: a page the agent opens goes in a new tab, and no clippy tool
   closes, ends, moves or brings forward that browser.
 
-**The three questions.** Each is a box on your screen that only your own click answers.
+**The questions.** Each is a box on your screen that only your own click answers.
 
 | Before | The box shows |
 |---|---|
