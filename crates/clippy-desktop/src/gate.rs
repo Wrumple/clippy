@@ -805,6 +805,16 @@ pub fn access_key_spends(letter: char, controls: &[(String, Option<String>)]) ->
         .map(|(name, _)| name.clone())
 }
 
+/// Whether a key combo holds Shift (Shift+Enter: a line break in a chat's box) (pure).
+pub fn with_shift(combo: &str) -> bool {
+    keys_of(combo).iter().any(|k| {
+        matches!(
+            k.as_str(),
+            "shift" | "lshift" | "rshift" | "leftshift" | "rightshift"
+        )
+    })
+}
+
 /// Whether a key combo is Enter (any of its keys): in a form's box it presses the form's button.
 pub fn key_enters(combo: &str) -> bool {
     keys_of(combo).iter().any(|k| is_enter(k))
@@ -945,7 +955,59 @@ const PUBLISHES_ON: &[(&[&str], &[&str])] = &[
         ],
         &["youtube.com"],
     ),
+    (&["reply"], &["youtube.com"]),
+    (&["comment", "reply"], &["reddit.com"]),
+    (&["comment", "reply", "repost"], &["linkedin.com"]),
+    (
+        &[
+            "comment",
+            "close with comment",
+            "submit review",
+            "create pull request",
+            "submit new issue",
+        ],
+        &["github.com"],
+    ),
+    (
+        &["send to everyone now", "send to everyone"],
+        &["substack.com"],
+    ),
 ];
+
+/// The sites where Enter in a box sends a message (a chat): `(host, path prefix)`; a host
+/// matches itself and its subdomains, an empty prefix any page of it.
+const ENTER_SENDS: &[(&str, &str)] = &[
+    ("discord.com", ""),
+    ("app.slack.com", ""),
+    ("web.whatsapp.com", ""),
+    ("web.telegram.org", ""),
+    ("www.messenger.com", ""),
+    ("teams.microsoft.com", ""),
+    ("teams.live.com", ""),
+    ("chat.google.com", ""),
+    ("x.com", "/messages"),
+    ("instagram.com", "/direct"),
+    ("linkedin.com", "/messaging"),
+    ("facebook.com", "/messages"),
+];
+
+/// Whether a bare Enter (or Ctrl+Enter) in a box of the page at `url` sends what the box holds
+/// as the owner: a chat site of [`ENTER_SENDS`] (pure).
+pub fn enter_sends(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    let rest = low.split_once("://").map_or(low.as_str(), |(_, r)| r);
+    let (host, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let path = path.split(['?', '#']).next().unwrap_or("/");
+    ENTER_SENDS.iter().any(|(site, prefix)| {
+        on_site(host, site)
+            && (prefix.is_empty() || path == *prefix || path.starts_with(&format!("{prefix}/")))
+    })
+}
 
 /// [`words`] less a keyboard shortcut at its end: a mail site names its button "Send
 /// (Ctrl-Enter)" (pure).
@@ -981,7 +1043,14 @@ fn on_site(host: &str, site: &str) -> bool {
 /// on its sites. Nothing outside a browser publishes (a "Publish" in an editor of this PC
 /// saves) (pure).
 pub fn publishes(name: &str, kind: &str, host: Option<&str>, browser: bool) -> bool {
-    if !browser || !matches!(kind, "Button" | "Hyperlink" | "MenuItem") {
+    // a Group / Custom / ListItem is a `div` a site made a button without its role: what is
+    // pressed itself (a tab of "Posts" is a TabItem, its words a Text: never)
+    if !browser
+        || !matches!(
+            kind,
+            "Button" | "SplitButton" | "Hyperlink" | "MenuItem" | "Group" | "Custom" | "ListItem"
+        )
+    {
         return false;
     }
     let n = without_shortcut(&words(name));
@@ -994,8 +1063,11 @@ pub fn publishes(name: &str, kind: &str, host: Option<&str>, browser: bool) -> b
     if kind != "Hyperlink" && PUBLISHES_PRESSED.contains(&n.as_str()) {
         return true;
     }
-    let Some(host) = host else {
-        return false;
+    // no address to tell the site by (an app-mode window): any site's name counts
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return PUBLISHES_ON
+            .iter()
+            .any(|(names, _)| names.contains(&n.as_str()));
     };
     PUBLISHES_ON
         .iter()
@@ -1045,23 +1117,184 @@ pub fn access_key_publishes(
 /// page can't choose it), the button and the page's title, then what is about to go out as the
 /// page holds it (`outgoing`: the text of the box nearest the button, read from the page; never
 /// words an agent passed), cleaned and cut (pure).
-pub fn post_question(button: &str, title: &str, host: Option<&str>, outgoing: &str) -> String {
+pub fn post_question(
+    button: &str,
+    title: &str,
+    host: Option<&str>,
+    outgoing: &str,
+    mail: &[String],
+) -> String {
     let head = match host.map(str::trim).filter(|h| !h.is_empty()) {
         Some(h) => format!("Post this as you on {}?", crate::util::clip(h, 80)),
         None => "Post this as you?".to_string(),
     };
     let button = crate::util::clip(&crate::reader::tidy(&as_shown(button)), 60);
     let page = crate::util::clip(&as_shown(&page_title(title)), 100);
-    let mut q = if page.is_empty() {
+    let q = if page.is_empty() {
         format!("{head}\n\n\"{button}\"")
     } else {
         format!("{head}\n\n\"{button}\" - {page}")
     };
-    let out = crate::util::clip(&crate::reader::tidy(&as_shown(outgoing)), 200);
-    if !out.is_empty() {
-        q.push_str(&format!("\n\n\"{out}\""));
+    with_outgoing(q, outgoing, mail)
+}
+
+/// What the owner is asked before Enter sends a message on a chat site ([`enter_sends`]):
+/// the site, the page, and what goes out (pure).
+pub fn send_question(title: &str, host: Option<&str>, outgoing: &str) -> String {
+    let head = match host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => format!("Send this as you on {}?", crate::util::clip(h, 80)),
+        None => "Send this as you?".to_string(),
+    };
+    let page = crate::util::clip(&as_shown(&page_title(title)), 100);
+    let q = if page.is_empty() {
+        head
+    } else {
+        format!("{head}\n\n{page}")
+    };
+    with_outgoing(q, outgoing, &[])
+}
+
+/// A question with what goes out under it: a mail's To / Subject lines, then its text
+/// ([`outgoing_shown`]).
+fn with_outgoing(mut q: String, outgoing: &str, mail: &[String]) -> String {
+    let out = outgoing_shown(outgoing);
+    if mail.is_empty() && out.is_empty() {
+        return q;
     }
-    q
+    q.push_str("\n\n");
+    for line in mail {
+        q.push_str(&crate::util::clip(&as_shown(line), 90));
+        q.push('\n');
+    }
+    if !out.is_empty() {
+        q.push_str(&out);
+    }
+    q.trim_end().to_string()
+}
+
+/// What goes out as the box shows it, in quotes: all of it up to 240 characters, else its first
+/// 150 and last 80 with "…" between and how long it is: `"<head>…<tail>" (1,840 characters)`
+/// (pure).
+pub fn outgoing_shown(text: &str) -> String {
+    let t = crate::reader::tidy(&as_shown(text));
+    let chars: Vec<char> = t.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= 240 {
+        return format!("\"{t}\"");
+    }
+    let head: String = chars[..150].iter().collect();
+    let tail: String = chars[chars.len() - 80..].iter().collect();
+    format!(
+        "\"{}…{}\" ({} characters)",
+        head.trim_end(),
+        tail.trim_start(),
+        thousands(chars.len())
+    )
+}
+
+/// A count with thousands marked: 1,840 (pure).
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Which line of a mail a box of the page is, by its name: "To" (the recipients) or "Subject",
+/// in the languages the post words cover (pure).
+pub fn mail_field(name: &str) -> Option<&'static str> {
+    let n = words(name);
+    const TO: &[&str] = &[
+        "to",
+        "recipients",
+        "to recipients",
+        "para",
+        "an",
+        "à",
+        "a",
+        "aan",
+        "destinatarios",
+        "destinataires",
+        "empfänger",
+        "destinatari",
+        "ontvangers",
+    ];
+    const SUBJECT: &[&str] = &[
+        "subject",
+        "add a subject",
+        "asunto",
+        "assunto",
+        "betreff",
+        "objet",
+        "oggetto",
+        "onderwerp",
+    ];
+    if TO.contains(&n.as_str()) {
+        Some("To")
+    } else if SUBJECT.contains(&n.as_str()) {
+        Some("Subject")
+    } else {
+        None
+    }
+}
+
+/// How long ago something was, as a refusal says it: "40 s", "3 min" (pure).
+pub fn ago_text(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min", s / 60)
+    }
+}
+
+/// How long a No to a post or an upload holds: the same question is not asked again.
+pub const NO_HOLDS: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The questions the owner said no to (or let run out), with when: a post by its host and
+/// button, an upload by its host and files.
+static SAID_NO: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How long ago the owner said no to the question `key`, while that No holds ([`NO_HOLDS`]).
+pub fn said_no(key: &str, now: std::time::Instant) -> Option<std::time::Duration> {
+    let mut list = SAID_NO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    list.retain(|(_, at)| now.saturating_duration_since(*at) < NO_HOLDS);
+    list.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, at)| now.saturating_duration_since(*at))
+}
+
+/// Remember the owner's No (or no answer) to the question `key`.
+pub fn remember_no(key: &str, now: std::time::Instant) {
+    let mut list = SAID_NO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    list.retain(|(k, _)| k != key);
+    list.push((key.to_string(), now));
+}
+
+/// The key of a post question: the site and the button, as the owner would tell them apart.
+pub fn post_key(host: Option<&str>, button: &str) -> String {
+    format!("post|{}|{}", host.unwrap_or(""), words(button))
+}
+
+/// The key of an upload question: the site and the files (their full paths, in order).
+pub fn upload_key(host: Option<&str>, files: &[String]) -> String {
+    format!(
+        "upload|{}|{}",
+        host.unwrap_or(""),
+        files.join("|").to_lowercase()
+    )
 }
 
 /// A file the owner is asked to let go up to a site.
@@ -1137,10 +1370,154 @@ pub fn upload_question(files: &[Upload], host: Option<&str>) -> String {
 pub const PICKER: &str = "a browser's file picker takes a file with web action=upload ref=<the page's control> file=<path> (the owner is asked); cancel this one first";
 
 /// Whether a window is a browser's "open file" picker: a dialog (`#32770`) of a browser's
-/// process (`exe`, its file name) holding the File name box an Open dialog has (control 1148),
-/// and not a Save dialog's (1001): a download's Save As works as before (pure).
-pub fn browser_file_picker(class: &str, exe: &str, open_box: bool, save_box: bool) -> bool {
-    class == "#32770" && crate::private::family_of_name(exe).is_some() && open_box && !save_box
+/// process (`exe`, its file name; None when it can't be read, then the browser whose window
+/// owns the dialog, `owner_exe`) that has no Save dialog's File name box (1001). It fails
+/// closed: a dialog still building itself (neither box yet) is the picker until it has the
+/// Save box, so a download's Save As works as before once it is built (pure).
+pub fn browser_file_picker(
+    class: &str,
+    exe: Option<&str>,
+    owner_exe: Option<&str>,
+    save_box: bool,
+) -> bool {
+    let browser = |e: Option<&str>| e.is_some_and(|e| crate::private::family_of_name(e).is_some());
+    class == "#32770" && !save_box && (browser(exe) || (exe.is_none() && browser(owner_exe)))
+}
+
+/// A key combo as one set of names: modifiers first in one order, then the key, lower case
+/// (`Ctrl+Shift+W`, `shift+control+w` alike) (pure).
+fn combo(k: &str) -> String {
+    let mut mods: Vec<&str> = Vec::new();
+    let mut key = String::new();
+    for p in keys_of(k) {
+        match p.as_str() {
+            "ctrl" | "control" | "lctrl" | "rctrl" | "leftctrl" | "rightctrl" => mods.push("ctrl"),
+            "alt" | "menu" | "lalt" | "ralt" | "leftalt" | "rightalt" => mods.push("alt"),
+            "shift" | "lshift" | "rshift" | "leftshift" | "rightshift" => mods.push("shift"),
+            "win" | "lwin" | "rwin" | "meta" | "super" | "cmd" => mods.push("win"),
+            other => key = other.to_string(),
+        }
+    }
+    mods.sort_unstable();
+    mods.dedup();
+    mods.push(&key);
+    mods.join("+")
+}
+
+/// Whether a key closes a browser's tab or window or brings a closed one back: never sent to
+/// the owner's lent browser (pure).
+pub fn closes_browser_key(k: &str) -> bool {
+    matches!(
+        combo(k).as_str(),
+        "ctrl+w" | "ctrl+shift+w" | "ctrl+f4" | "alt+f4" | "ctrl+shift+t" | "ctrl+q"
+    )
+}
+
+/// Whether a key opens a browser's developer tools (pure).
+pub fn opens_devtools_key(k: &str) -> bool {
+    matches!(
+        combo(k).as_str(),
+        "f12" | "ctrl+shift+i" | "ctrl+shift+j" | "ctrl+shift+c"
+    )
+}
+
+/// Whether a key pastes (pure).
+pub fn pastes_key(k: &str) -> bool {
+    matches!(
+        combo(k).as_str(),
+        "ctrl+v" | "shift+insert" | "ctrl+shift+v" | "shift+ins"
+    )
+}
+
+/// What clippy says of a browser's developer tools.
+pub const DEVTOOLS: &str = "that is the browser's developer tools: clippy doesn't open or use them (what is typed there runs in the page, signed in, past every question). Read the page with web action=read and press its own controls";
+
+/// What clippy says when a file or a picture would be pasted or dropped into a page.
+pub const PASTE: &str = "a file or a picture goes into a page with web action=upload ref=<the page's control> file=<path> (the owner is asked): it is not pasted or dropped there";
+
+/// Whether a page's address is a browser's developer tools (pure).
+pub fn devtools_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("devtools://") || u.starts_with("chrome-devtools://")
+}
+
+/// Whether a browser window's title is its developer tools' own window ("DevTools - ...",
+/// Firefox's "Developer Tools - ...") (pure).
+pub fn devtools_title(title: &str) -> bool {
+    let t = title.trim();
+    t == "DevTools"
+        || t.starts_with("DevTools - ")
+        || t.starts_with("Developer Tools - ")
+        || t.starts_with("Browser Toolbox")
+}
+
+/// A menu item's or button's name as words, without the shortcut a menu shows after a tab
+/// ("Paste\tCtrl+V") (pure).
+fn menu_words(name: &str) -> String {
+    words(name.split('\t').next().unwrap_or(name))
+}
+
+/// Whether a menu item or button of a browser opens its developer tools (pure).
+pub fn opens_devtools_item(name: &str, kind: &str) -> bool {
+    matches!(kind, "MenuItem" | "Button" | "SplitButton")
+        && matches!(
+            menu_words(name).as_str(),
+            "developer tools"
+                | "web developer tools"
+                | "open developer tools"
+                | "devtools"
+                | "inspect"
+                | "inspect element"
+                | "inspect accessibility properties"
+                | "browser console"
+                | "browser toolbox"
+        )
+}
+
+/// Whether a control of a browser's own frame (its tab strip, title bar, menu: not a page)
+/// closes a tab or the window, by its name: "Close", "Close tab", "Close window", "Close other
+/// tabs" (pure).
+pub fn closes_from_frame(name: &str, kind: &str) -> bool {
+    matches!(kind, "Button" | "MenuItem" | "SplitButton") && {
+        let n = menu_words(name);
+        n == "close" || n.starts_with("close ") || n == "exit" || n.starts_with("quit")
+    }
+}
+
+/// Whether a menu item pastes (a page's or the browser's context menu) (pure).
+pub fn paste_item(name: &str, kind: &str) -> bool {
+    matches!(kind, "MenuItem" | "Button") && {
+        let n = menu_words(name);
+        n == "paste" || n.starts_with("paste ")
+    }
+}
+
+/// Why `path` is not a plain local file's path, before anything on the disk is touched: a
+/// network or device path (`\\host\...`, `\\?\...`, `\\.\...`, `//host/...`), a path that
+/// is not a drive letter's (`C:\...`), a shortcut (`.lnk`, `.url`) (pure). The drive's kind is
+/// looked at after this.
+pub fn upload_path_refusal(path: &str) -> Option<String> {
+    let p = path.trim();
+    if p.starts_with("\\\\") || p.starts_with("//") || p.starts_with("\\/") || p.starts_with("/\\")
+    {
+        return Some(format!(
+            "{p}: a network or device path: give a file on this PC's own drives (C:\\...)"
+        ));
+    }
+    let b = p.as_bytes();
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    if !drive {
+        return Some(format!("{p}: give the full path (C:\\...)"));
+    }
+    if p.contains(['"', '*', '?', '<', '>', '|']) || p[2..].contains(':') {
+        return Some(format!("{p}: not a file's path"));
+    }
+    let low = p.to_ascii_lowercase();
+    if low.ends_with(".lnk") || low.ends_with(".url") {
+        return Some(format!("{p}: a shortcut: give the file it points to"));
+    }
+    None
 }
 
 /// The words of a file picker's Cancel and Close, in the languages the post words cover.
@@ -1271,7 +1648,7 @@ fn not_now(locked: bool, game: bool) -> Option<Answer> {
 }
 
 #[cfg(windows)]
-pub use ask::{ask, ask_in, owner_posts, owner_uploads, owner_yes};
+pub use ask::{ask, ask_in, owner_posts, owner_sends, owner_uploads, owner_yes};
 
 #[cfg(windows)]
 mod ask {
@@ -1629,19 +2006,44 @@ mod ask {
         title: &str,
         host: Option<&str>,
         outgoing: &str,
+        mail: &[String],
     ) -> Result<(), String> {
         if !crate::desktop::asks(crate::desktop::Ask::Post) {
             return Ok(());
         }
         const LEFT: &str = "Nothing was posted: leave the draft for the owner and tell them";
+        let key = super::post_key(host, button);
+        held(&key, LEFT)?;
+        let a = ask(&super::post_question(button, title, host, outgoing, mail));
+        remember(&a, &key);
         answered(
-            ask(&super::post_question(button, title, host, outgoing)),
+            a,
             &format!("{button:?}"),
             "posts as the owner",
             LEFT,
             format!(
                 "The owner said no to {button:?}. {LEFT}. Do not post it another way or try again"
             ),
+        )
+    }
+
+    /// Ask the owner whether Enter may send what the box holds on a chat site
+    /// ([`super::send_question`]): as [`owner_posts`], under the same switch.
+    pub fn owner_sends(title: &str, host: Option<&str>, outgoing: &str) -> Result<(), String> {
+        if !crate::desktop::asks(crate::desktop::Ask::Post) {
+            return Ok(());
+        }
+        const LEFT: &str = "Nothing was sent: leave the message for the owner and tell them";
+        let key = super::post_key(host, "enter");
+        held(&key, LEFT)?;
+        let a = ask(&super::send_question(title, host, outgoing));
+        remember(&a, &key);
+        answered(
+            a,
+            "Enter",
+            "sends a message as the owner",
+            LEFT,
+            format!("The owner said no. {LEFT}. Do not send it another way or try again"),
         )
     }
 
@@ -1653,17 +2055,55 @@ mod ask {
             return Ok(());
         }
         const LEFT: &str = "Nothing was uploaded: tell the owner which file the page is asking for";
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| format!("{}\\{}", f.folder, f.name))
+            .collect();
+        let key = super::upload_key(host, &paths);
+        held(&key, LEFT)?;
         let what = match files {
             [one] => format!("Uploading {:?}", one.name),
             many => format!("Uploading {} files", many.len()),
         };
+        let a = ask(&super::upload_question(files, host));
+        remember(&a, &key);
         answered(
-            ask(&super::upload_question(files, host)),
+            a,
             &what,
             "sends the owner's files off this PC",
             LEFT,
             format!("The owner said no. {LEFT}. Do not send it another way"),
         )
+    }
+
+    /// The same question the owner said no to in the last five minutes is not asked again.
+    fn held(key: &str, left: &str) -> Result<(), String> {
+        match super::said_no(key, std::time::Instant::now()) {
+            Some(ago) => Err(format!(
+                "asked {} ago: the owner said no. {left}",
+                super::ago_text(ago)
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// A No, or no answer, is remembered for [`held`].
+    fn remember(a: &Answer, key: &str) {
+        let no = match a {
+            Answer::No | Answer::Late => true,
+            #[cfg(test)]
+            Answer::Test(_) => TEST_REMEMBERS.with(std::cell::Cell::get),
+            _ => false,
+        };
+        if no {
+            super::remember_no(key, std::time::Instant::now());
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// A test of the hold sets this: its test answers count as a No.
+        pub static TEST_REMEMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// An answer as a tool says it: Ok for a Yes; else why nothing was done, `what` (the button,
@@ -2262,14 +2702,11 @@ mod tests {
             ("Share", "Button", Some("github.com")),
             ("Reply", "Button", Some("mail.google.com")),
             ("Reply", "Button", Some("outlook.live.com")),
-            ("Reply", "Button", None),
-            ("Comment", "Button", Some("github.com")),
             ("Schedule", "Hyperlink", Some("www.espn.com")),
             ("Poster", "Button", Some("shop.example.com")),
             ("Post", "Text", Some("x.com")),
             ("Post", "TabItem", Some("x.com")),
             ("Post", "Edit", Some("x.com")),
-            ("Post", "ListItem", Some("x.com")),
             ("Send money", "Button", Some("www.paypal.com")),
             ("Publishing", "Button", Some("studio.youtube.com")),
             ("Repost", "MenuItem", Some("notx.com")),
@@ -2305,19 +2742,32 @@ mod tests {
     #[test]
     fn a_browsers_file_picker_takes_no_name_and_no_open_but_cancels() {
         for exe in ["msedge.exe", "chrome.exe", "firefox.exe", "MSEDGE.EXE"] {
-            assert!(browser_file_picker("#32770", exe, true, false), "{exe}");
+            assert!(
+                browser_file_picker("#32770", Some(exe), None, false),
+                "{exe}"
+            );
         }
-        for (class, exe, open, save) in [
-            ("#32770", "msedge.exe", true, true),   // Save As
-            ("#32770", "msedge.exe", false, true),  // Save As
-            ("#32770", "msedge.exe", false, false), // a message
-            ("#32770", "notepad.exe", true, false), // another app's Open
-            ("#32770", "", true, false),            // a process not read
-            ("Chrome_WidgetWin_1", "msedge.exe", true, false),
+        // fail closed: a browser's dialog still building (no box yet), and one whose process
+        // can't be read while a browser's window owns it, are the picker until they show the
+        // Save box
+        for (exe, owner) in [(Some("msedge.exe"), None), (None, Some("chrome.exe"))] {
+            assert!(
+                browser_file_picker("#32770", exe, owner, false),
+                "{exe:?} {owner:?}"
+            );
+        }
+        for (class, exe, owner, save) in [
+            ("#32770", Some("msedge.exe"), None, true),   // Save As
+            ("#32770", Some("notepad.exe"), None, false), // another app's Open
+            ("#32770", Some("notepad.exe"), Some("msedge.exe"), false), // read: its own
+            ("#32770", None, None, false),                // nothing to go by
+            ("#32770", None, Some("notepad.exe"), false), // another app's dialog
+            ("#32770", None, Some("msedge.exe"), true),   // a browser's Save As
+            ("Chrome_WidgetWin_1", Some("msedge.exe"), None, false),
         ] {
             assert!(
-                !browser_file_picker(class, exe, open, save),
-                "{class} {exe} {open} {save}"
+                !browser_file_picker(class, exe, owner, save),
+                "{class} {exe:?} {owner:?} {save}"
             );
         }
         for (action, name, kind) in [
@@ -2366,18 +2816,52 @@ mod tests {
                 "P\u{43E}st",
                 "Home / X - Microsoft Edge",
                 Some("x.com"),
-                "Hello\u{202E} world \n\n second line"
+                "Hello\u{202E} world \n\n second line",
+                &[]
             ),
             "Post this as you on x.com?\n\n\"Post\" - Home / X\n\n\"Hello world second line\""
         );
         assert_eq!(
-            post_question("Send", "", None, ""),
+            post_question("Send", "", None, "", &[]),
             "Post this as you?\n\n\"Send\""
         );
-        let long = "word ".repeat(100);
-        let q = post_question("Post", "Home / X", Some("x.com"), &long);
+        // under 240 characters: all of it
+        let short = "a".repeat(240);
+        let q = post_question("Post", "Home / X", Some("x.com"), &short, &[]);
+        assert!(q.ends_with(&format!("\"{short}\"")), "{q}");
+        // longer: its first 150 and last 80, and how long it is
+        let long = format!("{}{}{}", "h".repeat(150), "m".repeat(1610), "t".repeat(80));
+        let q = post_question("Post", "Home / X", Some("x.com"), &long, &[]);
         let shown = q.rsplit("\n\n").next().unwrap();
-        assert!(shown.chars().count() <= 203, "{shown}");
+        assert_eq!(
+            shown,
+            format!(
+                "\"{}\u{2026}{}\" (1,840 characters)",
+                "h".repeat(150),
+                "t".repeat(80)
+            )
+        );
+        // a mail: its To and Subject above its text
+        let q = post_question(
+            "Send",
+            "Inbox - Outlook",
+            Some("outlook.live.com"),
+            "See you at 6",
+            &["To: pat@example.com".into(), "Subject: Dinner".into()],
+        );
+        assert!(
+            q.ends_with("\n\nTo: pat@example.com\nSubject: Dinner\n\"See you at 6\""),
+            "{q}"
+        );
+        // Enter on a chat site
+        assert_eq!(
+            send_question(
+                "General | Discord - Microsoft Edge",
+                Some("discord.com"),
+                "hi all"
+            ),
+            "Send this as you on discord.com?\n\nGeneral | Discord\n\n\"hi all\""
+        );
         let photo = Upload {
             name: "trip.jpg".into(),
             size: 2_516_582,
@@ -2424,20 +2908,382 @@ mod tests {
         }];
         ASKED.with(|a| a.borrow_mut().clear());
         set(r#"{"ask_post": false, "headless_apps": true}"#);
-        assert_eq!(owner_posts("Post", "Home / X", Some("x.com"), "hi"), Ok(()));
+        assert_eq!(
+            owner_posts("Post", "Home / X", Some("x.com"), "hi", &[]),
+            Ok(())
+        );
         let e = owner_uploads(&photo, Some("x.com")).unwrap_err();
         assert!(e.contains("Upload this file to x.com?"), "{e}");
         set(r#"{"ask_post": true, "ask_upload": false, "ask_spend": false}"#);
-        let e = owner_posts("Post", "Home / X", Some("x.com"), "hi").unwrap_err();
+        let e = owner_posts("Post", "Home / X", Some("x.com"), "hi", &[]).unwrap_err();
         assert!(e.contains("Post this as you on x.com?"), "{e}");
         assert_eq!(owner_uploads(&photo, Some("x.com")), Ok(()));
         // no setting turns the spend question off
         let e = owner_yes("Buy now", "Cart", Some("shop.example.com")).unwrap_err();
         assert!(e.contains("asked (test)"), "{e}");
         set("{}");
-        assert!(owner_posts("Post", "", None, "").is_err());
+        assert!(owner_posts("Post", "", None, "", &[]).is_err());
         TEST_SETTINGS.with(|s| *s.borrow_mut() = None);
         assert_eq!(ASKED.with(|a| a.borrow().len()), 4);
+    }
+
+    /// The keys clippy never sends: one that closes the owner's lent browser or a tab of it
+    /// (any spelling), one that opens a browser's developer tools; Paste is told apart, and
+    /// Shift+Enter from Enter.
+    #[test]
+    fn keys_that_close_a_lent_browser_open_devtools_or_paste_are_known_in_any_spelling() {
+        for k in [
+            "ctrl+w",
+            "Ctrl+W",
+            "control+w",
+            "ctrl+shift+w",
+            "shift+ctrl+W",
+            "ctrl+f4",
+            "alt+f4",
+            "Alt+F4",
+            "ctrl+shift+t",
+            "ctrl+q",
+            "lctrl+w",
+        ] {
+            assert!(closes_browser_key(k), "{k}");
+        }
+        for k in [
+            "w",
+            "ctrl+t",
+            "ctrl+shift+n",
+            "f4",
+            "ctrl+tab",
+            "alt+w",
+            "ctrl+alt+w",
+        ] {
+            assert!(!closes_browser_key(k), "{k}");
+        }
+        for k in ["f12", "F12", "ctrl+shift+i", "Ctrl+Shift+J", "shift+ctrl+c"] {
+            assert!(opens_devtools_key(k), "{k}");
+        }
+        for k in ["ctrl+i", "ctrl+c", "ctrl+shift+k", "f11", "i"] {
+            assert!(!opens_devtools_key(k), "{k}");
+        }
+        for k in ["ctrl+v", "Ctrl+V", "shift+insert", "ctrl+shift+v"] {
+            assert!(pastes_key(k), "{k}");
+        }
+        for k in ["v", "ctrl+c", "insert", "alt+v"] {
+            assert!(!pastes_key(k), "{k}");
+        }
+        assert!(with_shift("shift+enter") && with_shift("Shift+Return"));
+        assert!(!with_shift("enter") && !with_shift("ctrl+enter"));
+    }
+
+    /// A browser's developer tools are known by their page's address, their window's title and
+    /// the menu items that open them; the frame's Close controls and Paste items by their names.
+    #[test]
+    fn devtools_frame_close_controls_and_paste_items_are_known_by_name() {
+        for u in [
+            "devtools://devtools/bundled/devtools_app.html",
+            "DevTools://x",
+            "chrome-devtools://devtools/x",
+        ] {
+            assert!(devtools_url(u), "{u}");
+        }
+        for u in [
+            "https://devtools.example.com",
+            "about:blank",
+            "edge://settings",
+            "",
+        ] {
+            assert!(!devtools_url(u), "{u}");
+        }
+        for t in [
+            "DevTools - x.com/home",
+            "DevTools",
+            "Developer Tools - https://a.b",
+        ] {
+            assert!(devtools_title(t), "{t}");
+        }
+        for t in [
+            "Home / X - Microsoft Edge",
+            "DevTools tips - YouTube",
+            "Chrome DevTools - Google Search",
+        ] {
+            assert!(!devtools_title(t), "{t}");
+        }
+        for (n, k) in [
+            ("Developer tools", "MenuItem"),
+            ("Developer tools\tCtrl+Shift+I", "MenuItem"),
+            ("Inspect", "MenuItem"),
+            ("Web Developer Tools", "MenuItem"),
+            ("Browser Console", "MenuItem"),
+        ] {
+            assert!(opens_devtools_item(n, k), "{n}");
+        }
+        for (n, k) in [
+            ("Inspect", "Text"),
+            ("Developer tools", "Hyperlink"),
+            ("Tools", "MenuItem"),
+        ] {
+            assert!(!opens_devtools_item(n, k), "{n} {k}");
+        }
+        for (n, k) in [
+            ("Close", "Button"),
+            ("Close tab", "Button"),
+            ("Close window", "MenuItem"),
+            ("Close other tabs", "MenuItem"),
+            ("Exit", "MenuItem"),
+            ("Quit Firefox", "MenuItem"),
+        ] {
+            assert!(closes_from_frame(n, k), "{n}");
+        }
+        for (n, k) in [
+            ("Closed captions", "Button"),
+            ("Close", "Text"),
+            ("Close", "TabItem"),
+        ] {
+            assert!(!closes_from_frame(n, k), "{n} {k}");
+        }
+        for (n, k) in [
+            ("Paste", "MenuItem"),
+            ("Paste\tCtrl+V", "MenuItem"),
+            ("Paste as plain text", "MenuItem"),
+        ] {
+            assert!(paste_item(n, k), "{n}");
+        }
+        for (n, k) in [
+            ("Paste", "Text"),
+            ("Pastebin", "MenuItem"),
+            ("Copy", "MenuItem"),
+        ] {
+            assert!(!paste_item(n, k), "{n} {k}");
+        }
+        assert!(DEVTOOLS.starts_with("that is the browser's developer tools"));
+        assert!(PASTE.contains("web action=upload"));
+    }
+
+    /// An upload's path is a plain one on a drive of this PC before anything on the disk is
+    /// touched: no network or device path in any spelling, no relative path, no shortcut, no
+    /// stream.
+    #[test]
+    fn an_uploads_path_is_a_local_drive_letters_before_the_disk_is_touched() {
+        for p in [
+            r"\\server\share\a.jpg",
+            r"\\?\C:\a.jpg",
+            r"\\.\pipe\x",
+            r"\\?\UNC\server\share\a.jpg",
+            "//server/share/a.jpg",
+            r"\/server\a.jpg",
+            r"/\server\a.jpg",
+            " \\\\server\\a.jpg",
+        ] {
+            let why = upload_path_refusal(p).expect(p);
+            assert!(why.contains("a network or device path"), "{p}: {why}");
+        }
+        for p in [
+            "a.jpg",
+            r"Pictures\a.jpg",
+            r"\a.jpg",
+            "C:a.jpg",
+            "/c/a.jpg",
+            "",
+        ] {
+            let why = upload_path_refusal(p).expect(p);
+            assert!(why.contains("give the full path"), "{p}: {why}");
+        }
+        for p in [r"C:\x\Photo.LNK", r"C:\x\site.url"] {
+            let why = upload_path_refusal(p).expect(p);
+            assert!(
+                why.contains("a shortcut: give the file it points to"),
+                "{p}: {why}"
+            );
+        }
+        for p in [r"C:\x\a.jpg:secret", r"C:\x\a*.jpg", r"C:\x\a?.jpg"] {
+            assert!(upload_path_refusal(p).is_some(), "{p}");
+        }
+        for p in [
+            r"C:\Users\pat\Pictures\trip.jpg",
+            "D:/photos/a.png",
+            r"e:\a b\c.pdf",
+        ] {
+            assert_eq!(upload_path_refusal(p), None, "{p}");
+        }
+    }
+
+    /// On a chat site a bare Enter in its box sends: asked, on the whole site or only on its
+    /// messages' pages.
+    #[test]
+    fn enter_sends_on_chat_sites_and_their_message_pages_only() {
+        for u in [
+            "https://discord.com/channels/1/2",
+            "https://app.slack.com/client/T1/C2",
+            "https://web.whatsapp.com/",
+            "https://web.telegram.org/a/#123",
+            "https://www.messenger.com/t/1",
+            "https://teams.microsoft.com/v2/",
+            "https://teams.live.com/v2/",
+            "https://chat.google.com/room/x",
+            "https://x.com/messages",
+            "https://x.com/messages/123-456",
+            "https://www.instagram.com/direct/t/1",
+            "https://www.linkedin.com/messaging/thread/1/",
+            "https://www.facebook.com/messages/t/1",
+        ] {
+            assert!(enter_sends(u), "{u}");
+        }
+        for u in [
+            "https://x.com/home",
+            "https://x.com/messagesfoo",
+            "https://www.instagram.com/p/1",
+            "https://www.linkedin.com/feed/",
+            "https://www.facebook.com/",
+            "https://discord.com.evil.example/channels",
+            "https://slack.com/",
+            "",
+        ] {
+            assert!(!enter_sends(u), "{u}");
+        }
+    }
+
+    /// More names post on the sites that use them; Submit and Save never do; with no site
+    /// known a post word counts; a tab or a text named Posts never asks.
+    #[test]
+    fn more_post_names_more_kinds_and_an_unknown_site_fails_closed() {
+        for (n, k, h) in [
+            ("Comment", "Button", "www.reddit.com"),
+            ("Reply", "Button", "old.reddit.com"),
+            ("Reply", "Button", "www.youtube.com"),
+            ("Comment", "Button", "www.linkedin.com"),
+            ("Repost", "Button", "www.linkedin.com"),
+            ("Comment", "Button", "github.com"),
+            ("Close with comment", "Button", "github.com"),
+            ("Submit review", "Button", "github.com"),
+            ("Create pull request", "SplitButton", "github.com"),
+            ("Submit new issue", "Button", "github.com"),
+            ("Send to everyone now", "Button", "pat.substack.com"),
+            ("Post", "Group", "x.com"),
+            ("Post", "Custom", "x.com"),
+            ("Post", "ListItem", "x.com"),
+            ("Post", "SplitButton", "x.com"),
+        ] {
+            assert!(publishes(n, k, Some(h), true), "{n} {k} {h}");
+        }
+        for (n, k, h) in [
+            ("Create", "Button", "github.com"),
+            ("Submit", "Button", "github.com"),
+            ("Save", "Button", "www.linkedin.com"),
+            ("Posts", "TabItem", "x.com"),
+            ("Posts", "Text", "x.com"),
+            ("Post", "Text", "x.com"),
+            ("Comment", "Button", "www.amazon.com"),
+        ] {
+            assert!(!publishes(n, k, Some(h), true), "{n} {k} {h}");
+        }
+        // no site known: any post word counts
+        for n in ["Reply", "Comment", "Repost", "Post"] {
+            assert!(publishes(n, "Button", None, true), "{n}");
+            assert!(publishes(n, "Button", Some(""), true), "{n}");
+        }
+        assert!(!publishes("Save", "Button", None, true));
+        assert_eq!(
+            post_question("Reply", "", None, "", &[]),
+            "Post this as you?\n\n\"Reply\""
+        );
+    }
+
+    /// A mail's To and Subject boxes are known by their names in the languages covered.
+    #[test]
+    fn a_mails_to_and_subject_boxes_are_known_by_name() {
+        for n in [
+            "To",
+            "to",
+            "Recipients",
+            "To recipients",
+            "Para",
+            "An",
+            "À",
+            "Aan",
+            "Empfänger",
+        ] {
+            assert_eq!(mail_field(n), Some("To"), "{n}");
+        }
+        for n in [
+            "Subject",
+            "Add a subject",
+            "Asunto",
+            "Betreff",
+            "Objet",
+            "Onderwerp",
+        ] {
+            assert_eq!(mail_field(n), Some("Subject"), "{n}");
+        }
+        for n in ["Cc", "Bcc", "Message body", "Search", "Today", ""] {
+            assert_eq!(mail_field(n), None, "{n}");
+        }
+    }
+
+    /// A No holds five minutes: the same post (site and button) or upload (site and files) is
+    /// refused unasked meanwhile; another button, site or file is asked.
+    #[cfg(windows)]
+    #[test]
+    fn a_no_holds_five_minutes_for_the_same_question_only() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let key = post_key(Some("hold-a.example"), "Post");
+        assert_eq!(said_no(&key, t0), None);
+        remember_no(&key, t0);
+        assert_eq!(
+            said_no(&key, t0 + Duration::from_secs(90)),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            said_no(&post_key(Some("hold-a.example"), "post"), t0),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            said_no(&post_key(Some("hold-a.example"), "Reply"), t0),
+            None
+        );
+        assert_eq!(said_no(&post_key(Some("hold-b.example"), "Post"), t0), None);
+        assert_eq!(said_no(&key, t0 + NO_HOLDS), None);
+        let files = |p: &str| vec![p.to_string()];
+        let up = upload_key(Some("hold-a.example"), &files(r"C:\x\a.jpg"));
+        remember_no(&up, t0);
+        assert!(
+            said_no(
+                &upload_key(Some("hold-a.example"), &files(r"C:\X\A.jpg")),
+                t0
+            )
+            .is_some()
+        );
+        assert_eq!(
+            said_no(
+                &upload_key(Some("hold-a.example"), &files(r"C:\x\b.jpg")),
+                t0
+            ),
+            None
+        );
+        assert_eq!(ago_text(Duration::from_secs(42)), "42 s");
+        assert_eq!(ago_text(Duration::from_secs(130)), "2 min");
+
+        // through the question: a No is remembered, and the next ask is refused unasked (the
+        // test's own settings: both questions on)
+        crate::desktop::TEST_SETTINGS.with(|s| *s.borrow_mut() = Some("{}".into()));
+        ASKED.with(|a| a.borrow_mut().clear());
+        ask::TEST_REMEMBERS.with(|r| r.set(true));
+        let first = owner_posts("Post", "Home", Some("hold-c.example"), "hi", &[]).unwrap_err();
+        assert!(first.contains("asked (test)"), "{first}");
+        let again = owner_posts("Post", "Home", Some("hold-c.example"), "hi", &[]).unwrap_err();
+        assert!(
+            again.starts_with("asked 0 s ago: the owner said no. Nothing was posted"),
+            "{again}"
+        );
+        let sent = owner_sends("Chat", Some("hold-c.example"), "hi").unwrap_err();
+        assert!(sent.contains("asked (test)"), "{sent}");
+        let again = owner_sends("Chat", Some("hold-c.example"), "hi").unwrap_err();
+        assert!(
+            again.starts_with("asked 0 s ago: the owner said no. Nothing was sent"),
+            "{again}"
+        );
+        ask::TEST_REMEMBERS.with(|r| r.set(false));
+        crate::desktop::TEST_SETTINGS.with(|s| *s.borrow_mut() = None);
+        assert_eq!(ASKED.with(|a| a.borrow().len()), 2);
     }
 
     /// The box answers Yes only to the real mouse: a posted click, `BM_CLICK` (what UI

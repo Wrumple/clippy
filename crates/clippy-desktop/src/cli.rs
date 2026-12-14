@@ -235,6 +235,10 @@ fn help(name: Option<&str>) -> i32 {
         print!("{}", tool_help(t, brand().program));
         return 0;
     }
+    if name == "asks" {
+        println!("{}", asks_help_text(brand().program));
+        return 0;
+    }
     if COMMANDS.contains(&name) || ext().commands.iter().any(|c| c.name == name) {
         print!("{}", usage());
         return 0;
@@ -644,6 +648,19 @@ pub fn asks_refusal(change: bool, by_agent: impl FnOnce() -> bool) -> Option<Str
         )
     })
 }
+
+/// `help asks`: the switches, who may turn them, and what that check is worth.
+fn asks_help_text(p: &str) -> String {
+    format!(
+        "{p} asks                       the owner's questions and whether each is asked\n\
+         {p} asks post on|off           ask before a press that posts or sends as the owner\n\
+         {p} asks upload on|off         ask before a file of the owner's goes up to a site\n\n\
+         The spend question has no off switch. A change is taken only when typed in the owner's own terminal: refused over MCP, under a coding agent (above it, in its environment, in an editor that runs one, a command it left running) and with input that is no console. {ASKS_HONEST}"
+    )
+}
+
+/// What the switch's check guards, said plainly.
+pub const ASKS_HONEST: &str = "This guards against an agent's own command, not against a program that edits the settings file.";
 
 /// What `asks` lists: the three questions and whether each is asked.
 #[cfg(windows)]

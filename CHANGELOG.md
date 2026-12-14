@@ -12,6 +12,10 @@
 - The question box grows to fit its text, and two questions never stack.
 - A browser's file picker takes a file only through `web action=upload`, so a No to an upload can't be walked around.
 - More sign-in pages are recognised, and a page that redirects while it is read is read instead of failing.
+- A browser you lend is never closed, ended, moved or brought forward, and a browser's developer tools are off limits everywhere.
+- A drag from another window and a paste of a copied file or picture into a page are refused; upload paths must be on this PC's own drives.
+- Enter on a chat site asks "Send this as you on <site>?"; replies and comments on Reddit, YouTube, LinkedIn and GitHub ask.
+- The post box shows the start and end of a long text with its length, and a mail's To and Subject. A No holds for 5 minutes.
 
 ## 0.1.0
 

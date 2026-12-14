@@ -200,15 +200,123 @@ pub fn shell_session(table: &[crate::private::Proc], me: u32) -> Option<u32> {
     outer
 }
 
-/// Whether THIS process was started by a coding agent (its shell tool, or as its MCP server).
+/// Environment variables a coding agent sets for the commands it runs, seen on this PC or in
+/// the agent's own code: Claude Code, Codex, Gemini CLI.
+const AGENT_ENV_VARS: [&str; 6] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_PID",
+    "CODEX_CI",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "GEMINI_CLI",
+];
+
+/// Editors whose built-in agent runs commands in a terminal of theirs (lower case).
+const IDE_EXES: [&str; 4] = [
+    "code.exe",
+    "code - insiders.exe",
+    "cursor.exe",
+    "windsurf.exe",
+];
+
+/// Shells a person types commands in (the wrappers of [`SHELL_EXES`] are not).
+const TYPED_SHELLS: [&str; 9] = [
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "bash.exe",
+    "sh.exe",
+    "zsh.exe",
+    "dash.exe",
+    "fish.exe",
+    "nu.exe",
+];
+
+/// Whether an agent's mark is in the environment `get` reads (pure).
+pub fn agent_env(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    AGENT_ENV_VARS
+        .iter()
+        .any(|k| get(k).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Whether an editor that runs an agent ([`IDE_EXES`]) is above process `me` (pure).
+pub fn ide_above(table: &[crate::private::Proc], me: u32) -> bool {
+    let mut at = me;
+    for _ in 0..24 {
+        let Some(p) = table.iter().find(|p| p.pid == at) else {
+            return false;
+        };
+        if at != me && IDE_EXES.contains(&p.name.to_ascii_lowercase().as_str()) {
+            return true;
+        }
+        if p.ppid == at || p.ppid == 0 {
+            return false;
+        }
+        at = p.ppid;
+    }
+    false
+}
+
+/// Whether the chain of parents above `me` breaks (a parent has ended, or its pid now names a
+/// process started after its child) before it reaches a shell a person types in whose own
+/// parent is alive: what a command run by an agent and left behind looks like (pure; `born`
+/// is a process's start time, 0 unknown).
+pub fn orphaned(table: &[crate::private::Proc], me: u32, born: &dyn Fn(u32) -> u64) -> bool {
+    let Some(mut child) = table.iter().find(|p| p.pid == me) else {
+        return true;
+    };
+    for _ in 0..24 {
+        let at = child.ppid;
+        if at == 0 || at == child.pid {
+            return true;
+        }
+        let Some(p) = table.iter().find(|p| p.pid == at) else {
+            return true;
+        };
+        let (b_child, b_parent) = (born(child.pid), born(p.pid));
+        if b_child != 0 && b_parent > b_child {
+            return true;
+        }
+        if TYPED_SHELLS.contains(&p.name.to_ascii_lowercase().as_str()) {
+            let alive = table.iter().any(|q| q.pid == p.ppid && q.pid != p.pid)
+                && (born(p.pid) == 0 || born(p.ppid) <= born(p.pid));
+            if alive {
+                return false;
+            }
+        }
+        child = p;
+    }
+    true
+}
+
+/// Whether this process's input is a console a person types in (not a pipe, a file or NUL).
+fn stdin_is_console() -> bool {
+    use windows::Win32::System::Console::{
+        CONSOLE_MODE, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+    };
+    // SAFETY: pure queries of this process's own handle.
+    unsafe {
+        let Ok(h) = GetStdHandle(STD_INPUT_HANDLE) else {
+            return false;
+        };
+        let mut mode = CONSOLE_MODE::default();
+        GetConsoleMode(h, &mut mode).is_ok()
+    }
+}
+
+/// Whether THIS process may have been started by a coding agent (its shell tool, or as its MCP
+/// server), rather than typed by a person in their own terminal: an agent above it, an agent's
+/// mark in its environment, an editor that runs agents above it, a broken chain of parents, or
+/// input that is no console. Guards the owner's own settings against an agent's command, not
+/// against a program that edits the settings file.
 pub fn started_by_agent() -> bool {
-    find_agent(
-        &crate::private::snapshot(),
-        std::process::id(),
-        &console_pids(),
-        &[],
-    )
-    .is_some()
+    let table = crate::private::snapshot();
+    let me = std::process::id();
+    !stdin_is_console()
+        || agent_env(&|k| std::env::var(k).ok())
+        || find_agent(&table, me, &console_pids(), &[]).is_some()
+        || ide_above(&table, me)
+        || orphaned(&table, me, &crate::private::created)
 }
 
 /// The desktop this thread works on, as a ref records it: a hidden desktop's name, `ghost` for
@@ -1256,6 +1364,78 @@ mod tests {
         assert_eq!(find_agent(&table, 41, &[41], &[20]), Some(20));
         // the chain wins over the console
         assert_eq!(find_agent(&table, 21, &[21, 51], &[50]), Some(20));
+    }
+
+    /// The owner's switches are changed only from a terminal a person types in: an agent's mark
+    /// in the environment, an editor that runs agents, or a chain of parents that breaks (an
+    /// ended parent, a reused pid) before a typing shell with a live parent all say an agent.
+    #[test]
+    fn an_agents_mark_an_editor_or_a_broken_chain_says_an_agent() {
+        let env = |set: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                set.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        for mark in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_PID",
+            "CODEX_CI",
+            "CODEX_SANDBOX_NETWORK_DISABLED",
+            "GEMINI_CLI",
+        ] {
+            let set: &'static [(&str, &str)] = Box::leak(Box::new([(mark, "1")]));
+            assert!(agent_env(&env(set)), "{mark}");
+        }
+        assert!(!agent_env(&env(&[("PATH", "C:\\"), ("CLAUDECODE", " ")])));
+        assert!(!agent_env(&env(&[])));
+
+        let row = |pid, ppid, name: &str| crate::private::Proc {
+            pid,
+            ppid,
+            name: name.into(),
+            threads: 1,
+        };
+        let table = vec![
+            row(1, 0, "explorer.exe"),
+            row(2, 1, "WindowsTerminal.exe"),
+            row(3, 2, "pwsh.exe"),   // the owner's terminal
+            row(4, 3, "clippy.exe"), // typed there
+            row(5, 3, "python.exe"),
+            row(6, 5, "clippy.exe"), // a script the owner ran there
+            row(10, 1, "Code.exe"),
+            row(11, 10, "pwsh.exe"),
+            row(12, 11, "clippy.exe"), // an editor's terminal
+            row(20, 19, "bash.exe"),   // 19 has ended: a shell left behind
+            row(21, 20, "clippy.exe"),
+            row(30, 29, "timeout.exe"), // its bash has ended
+            row(31, 30, "clippy.exe"),
+            row(40, 1, "svchost.exe"),
+            row(41, 40, "clippy.exe"), // no shell at all above it
+            row(50, 2, "cmd.exe"),     // pid 50 reused: started after its child
+            row(51, 50, "clippy.exe"),
+        ];
+        assert!(!ide_above(&table, 4));
+        assert!(ide_above(&table, 12));
+        assert!(
+            !ide_above(&table, 10),
+            "the editor itself is no agent above it"
+        );
+        let born = |pid: u32| match pid {
+            50 => 900,
+            51 => 500,
+            _ => 100 + u64::from(pid),
+        };
+        assert!(!orphaned(&table, 4, &born));
+        assert!(!orphaned(&table, 6, &born));
+        for me in [21, 31, 41, 51, 999] {
+            assert!(orphaned(&table, me, &born), "{me}");
+        }
+        // start times unknown (0): the chain alone
+        assert!(!orphaned(&table, 51, &|_| 0));
+        assert!(orphaned(&table, 21, &|_| 0));
     }
 
     /// A program file's subsystem is read from its headers (PE32 and PE32+ alike); anything

@@ -53,6 +53,24 @@ fn has(fmt: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(fmt) }.is_ok()
 }
 
+/// Whether the clipboard holds files (copied in a folder) or a picture: a paste of it into a
+/// page would upload it. Only looked at, never opened or read (the clipboard is the owner's, one
+/// for the session, the hidden desktops' too).
+pub fn holds_file_or_picture() -> bool {
+    // CF_BITMAP 2, CF_DIB 8, CF_DIBV5 17
+    has(u32::from(CF_HDROP.0))
+        || [2u32, 8, 17].into_iter().any(has)
+        || [
+            "PNG",
+            "image/png",
+            "FileName",
+            "FileNameW",
+            "Shell IDList Array",
+        ]
+        .into_iter()
+        .any(|n| has(format_id(n)))
+}
+
 fn text() -> Option<String> {
     // SAFETY: the clipboard is open; the handle's memory is locked only while copied.
     unsafe {

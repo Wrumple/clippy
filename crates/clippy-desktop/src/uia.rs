@@ -1080,7 +1080,10 @@ impl Uia {
                 .ok()
                 .map(|el| Node::read(el, true))
         };
+        // a docked pane of the browser's developer tools is a Document too: never the page
+        let tools = |n: &Node| n.value.as_deref().is_some_and(crate::gate::devtools_url);
         if let (Some(n), Some(p)) = (&first, place)
+            && !tools(n)
             && area(n.rect.intersect(&p)) * 10 >= area(p) * 6
         {
             return first;
@@ -1097,13 +1100,12 @@ impl Uia {
                 64,
             )
             .ok()?;
+        let docs = docs.into_iter().filter(|n| !tools(n));
         match place {
             Some(p) => docs
-                .into_iter()
                 .filter(|n| area(n.rect.intersect(&p)) * 10 >= area(p) * 6)
                 .max_by_key(|n| area(n.rect.intersect(&p))),
             None => docs
-                .into_iter()
                 .filter(|n| !n.rect.empty())
                 .max_by_key(|n| area(n.rect)),
         }
@@ -1738,6 +1740,51 @@ impl Uia {
                 .any(|p| p.trim().eq_ignore_ascii_case("multiline=true")),
             empty: n.value.as_deref().is_none_or(|v| v.trim().is_empty()),
         })
+    }
+
+    /// Whether the keyboard focus is on `el` or inside it.
+    pub fn holds_focus(&self, el: &IUIAutomationElement) -> bool {
+        // SAFETY: UIA calls on live elements, bounded by the timeouts set in `new`.
+        unsafe {
+            let Ok(mut at) = self.a.GetFocusedElement() else {
+                return false;
+            };
+            let Ok(walker) = self.a.RawViewWalker() else {
+                return false;
+            };
+            for _ in 0..30 {
+                if self
+                    .a
+                    .CompareElements(&at, el)
+                    .is_ok_and(|same| same.as_bool())
+                {
+                    return true;
+                }
+                match walker.GetParentElement(&at) {
+                    Ok(p) => at = p,
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+    }
+
+    /// The address of the page (the nearest Document above it, its value) that holds `el`, and
+    /// whether `el` is in a page at all: None for a browser's own frame (its tab strip, title
+    /// bar, menus), Some("") for a page with no address.
+    pub fn page_of(&self, el: &IUIAutomationElement) -> Option<String> {
+        // SAFETY: UIA calls on a live element, bounded by the timeouts set in `new`.
+        unsafe {
+            let walker = self.a.RawViewWalker().ok()?;
+            let mut at = el.clone();
+            for _ in 0..80 {
+                if at.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
+                    return Some(self.current(&at).ok()?.value.unwrap_or_default());
+                }
+                at = walker.GetParentElement(&at).ok()?;
+            }
+            None
+        }
     }
 
     /// Select the text of an editable element through its text pattern (no key is pressed):

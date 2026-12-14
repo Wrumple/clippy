@@ -225,6 +225,9 @@ pub fn act(ctx: &mut Ctx, a: &Value) -> R {
             return Err(crate::gate::PICKER.into());
         }
     }
+    if let Some(why) = press_refusal(ctx, HWND(hwnd as *mut _), &el, &action)? {
+        return Err(why.into());
+    }
     if matches!(action.as_str(), "type" | "keys") {
         return act_keys(ctx, a, &action, hwnd, &el);
     }
@@ -310,44 +313,181 @@ pub(crate) fn file_picker(top: HWND) -> bool {
     if win::class_of(top) != "#32770" {
         return false;
     }
-    let exe = crate::private::image_path(win::pid_of(top))
-        .and_then(|p| p.rsplit(['\\', '/']).next().map(str::to_string))
-        .unwrap_or_default();
-    crate::private::family_of_name(&exe).is_some()
-        && crate::gate::browser_file_picker(
-            "#32770",
-            &exe,
-            crate::hinput::dialog_box(top, 1148).is_some(),
-            crate::hinput::dialog_box(top, 1001).is_some(),
-        )
+    let exe_of = |pid: u32| {
+        crate::private::image_path(pid)
+            .and_then(|p| p.rsplit(['\\', '/']).next().map(str::to_string))
+    };
+    let exe = exe_of(win::pid_of(top));
+    // a process that can't be read: the browser whose window owns the dialog says
+    let owner_exe = if exe.is_none() {
+        use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+        // SAFETY: a pure query.
+        unsafe { GetWindow(top, GW_OWNER) }
+            .ok()
+            .and_then(|o| exe_of(win::pid_of(o)))
+    } else {
+        None
+    };
+    crate::gate::browser_file_picker(
+        "#32770",
+        exe.as_deref(),
+        owner_exe.as_deref(),
+        crate::hinput::dialog_box(top, 1001).is_some(),
+    )
 }
 
-/// Whether `h` is in a browser's file picker: its own top-level window (not its owner's: the
-/// picker is owned by the browser's window) is one.
-pub(crate) fn in_file_picker(h: HWND) -> bool {
+/// The top-level window that holds `h`: its own (a dialog's, not its owner's: the picker is
+/// owned by the browser's window).
+fn own_top(h: HWND) -> HWND {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
     // SAFETY: a pure query.
     let r = unsafe { GetAncestor(h, GA_ROOT) };
-    file_picker(if r.0.is_null() { h } else { r })
+    if r.0.is_null() { h } else { r }
+}
+
+/// The window under screen point x,y.
+fn window_from_point(x: i32, y: i32) -> HWND {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    // SAFETY: a pure query.
+    unsafe { WindowFromPoint(POINT { x, y }) }
+}
+
+/// Whether `h` is in a browser's file picker.
+pub(crate) fn in_file_picker(h: HWND) -> bool {
+    file_picker(own_top(h))
 }
 
 /// Whether the window at screen point x,y is in a browser's file picker.
 fn file_picker_at(x: i32, y: i32) -> bool {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
-    // SAFETY: a pure query.
-    in_file_picker(unsafe { WindowFromPoint(POINT { x, y }) })
+    in_file_picker(window_from_point(x, y))
 }
 
-/// Whether keys meant for window `top` would land in a browser's file picker: it is one, its
-/// keyboard focus is in one, or (on the owner's screen, where real keys go to the front window)
-/// one is in front.
-fn keys_reach_picker(top: HWND) -> bool {
-    in_file_picker(top)
-        || in_file_picker(crate::hinput::key_target(top))
+/// Whether `h` is in a window of the owner's own browser, lent (grant.rs).
+pub(crate) fn lent_window(h: HWND) -> bool {
+    let pid = win::pid_of(own_top(h));
+    pid != 0 && private::scan().granted.contains(&pid)
+}
+
+/// Whether `h` is in a browser's own developer tools window.
+pub(crate) fn devtools_window(h: HWND) -> bool {
+    let t = own_top(h);
+    browser_window(t) && crate::gate::devtools_title(&win::text_of(t))
+}
+
+/// Whether `h` is in a browser's window.
+fn in_browser(h: HWND) -> bool {
+    browser_window(own_top(h))
+}
+
+/// Whether keys meant for window `top` would land in a window `is` tells: `top` itself, the
+/// window holding its keyboard focus, or (on the owner's screen, where real keys go to the
+/// front window) the one in front.
+fn keys_reach(top: HWND, is: &dyn Fn(HWND) -> bool) -> bool {
+    is(top)
+        || is(crate::hinput::key_target(top))
         || (!crate::desktop::on_hidden()
             && !crate::desktop::ghost()
-            && in_file_picker(HWND(win::foreground() as *mut _)))
+            && is(HWND(win::foreground() as *mut _)))
+}
+
+/// Whether keys meant for window `top` would land in a browser's file picker.
+fn keys_reach_picker(top: HWND) -> bool {
+    keys_reach(top, &in_file_picker)
+}
+
+/// Why `list` may not be pressed toward window `top`, or None: a key that closes the owner's
+/// lent browser or a tab of it; one that opens a browser's developer tools, or any key into
+/// them; Paste into a browser while the clipboard holds a file or a picture; a name or Open
+/// into a browser's file picker (gate.rs).
+fn keys_refusal(ctx: &mut Ctx, top: HWND, list: &[String]) -> Option<&'static str> {
+    if !list.iter().all(|k| crate::gate::picker_key_allows(k)) && keys_reach_picker(top) {
+        return Some(crate::gate::PICKER);
+    }
+    if list.iter().any(|k| crate::gate::closes_browser_key(k)) && keys_reach(top, &lent_window) {
+        return Some(crate::grant::THEIRS);
+    }
+    if list.iter().any(|k| crate::gate::opens_devtools_key(k)) && keys_reach(top, &in_browser) {
+        return Some(crate::gate::DEVTOOLS);
+    }
+    if !list.is_empty() && typing_reaches_devtools(ctx, top) {
+        return Some(crate::gate::DEVTOOLS);
+    }
+    if list.iter().any(|k| crate::gate::pastes_key(k))
+        && keys_reach(top, &in_browser)
+        && crate::clip::holds_file_or_picture()
+    {
+        return Some(crate::gate::PASTE);
+    }
+    None
+}
+
+/// Why an action on the element `el` of window `h` is refused, or None: anything in a
+/// browser's developer tools, reading too; else (reading is never refused) a press of a menu
+/// item that opens
+/// them; in the owner's lent browser, closing a window and the Close controls of its frame (its
+/// tabs, title bar, menu: not a page's own); a Paste menu item in a browser while the clipboard
+/// holds a file or a picture.
+fn press_refusal(
+    ctx: &mut Ctx,
+    h: HWND,
+    el: &IUIAutomationElement,
+    action: &str,
+) -> Result<Option<&'static str>, String> {
+    if !in_browser(h) {
+        return Ok(None);
+    }
+    let u = ctx.uia()?;
+    let page = u.page_of(el);
+    if devtools_window(h) || page.as_deref().is_some_and(crate::gate::devtools_url) {
+        return Ok(Some(crate::gate::DEVTOOLS));
+    }
+    if matches!(action, "read" | "get_text" | "text" | "get" | "value") {
+        return Ok(None);
+    }
+    let lent = lent_window(h);
+    if lent && matches!(action, "close") {
+        return Ok(Some(crate::grant::THEIRS));
+    }
+    // a right-click opens a menu; a middle-click on a tab (the frame, not the page) closes it
+    match action {
+        "right_click" => return Ok(None),
+        "middle_click" if lent && page.is_none() => return Ok(Some(crate::grant::THEIRS)),
+        "middle_click" => return Ok(None),
+        _ => {}
+    }
+    if !crate::gate::presses(action) {
+        return Ok(None);
+    }
+    let n = u.current(el)?;
+    let kind = uia::type_name(n.ctype);
+    if crate::gate::opens_devtools_item(&n.name, kind) {
+        return Ok(Some(crate::gate::DEVTOOLS));
+    }
+    if lent && page.is_none() && crate::gate::closes_from_frame(&n.name, kind) {
+        return Ok(Some(crate::grant::THEIRS));
+    }
+    if crate::gate::paste_item(&n.name, kind) && crate::clip::holds_file_or_picture() {
+        return Ok(Some(crate::gate::PASTE));
+    }
+    Ok(None)
+}
+
+/// Whether keys or text for window `top` would land in a browser's developer tools: their own
+/// window, or the focus inside a docked pane of them.
+fn typing_reaches_devtools(ctx: &mut Ctx, top: HWND) -> bool {
+    if keys_reach(top, &devtools_window) {
+        return true;
+    }
+    if !keys_reach(top, &in_browser) {
+        return false;
+    }
+    let Ok(u) = ctx.uia() else {
+        return false;
+    };
+    u.focused()
+        .and_then(|f| u.page_of(&f.el))
+        .is_some_and(|url| crate::gate::devtools_url(&url))
 }
 
 /// What clippy says when text would have to be typed into a window that is not in front on the
@@ -409,7 +549,25 @@ pub(crate) fn type_into(
         // VK_DELETE: what is selected goes
         hinput::send_key(h, 0x2E)?;
     }
-    hinput::send_text(h, value)?;
+    if away {
+        hinput::send_text(h, value)?;
+    } else {
+        // the owner's screen: they may take the keyboard back at any moment. Before each piece
+        // the window is still in front and the focus still in the box, else typing stops there
+        let chars: Vec<char> = value.chars().collect();
+        let mut sent = 0;
+        for piece in chars.chunks(32) {
+            let still = win::foreground() == top.0 as isize && ctx.uia()?.holds_focus(el);
+            if !still {
+                return Err(format!(
+                    "typed {sent} of {} characters, then stopped: the owner took the keyboard (that window is no longer in front, or its box lost the focus). What is in the box is theirs now: tell them",
+                    chars.len()
+                ));
+            }
+            hinput::send_text(h, &piece.iter().collect::<String>())?;
+            sent += piece.len();
+        }
+    }
     let want = if replace {
         value.to_string()
     } else {
@@ -553,6 +711,10 @@ pub fn window(ctx: &mut Ctx, a: &Value) -> R {
     }
     let (w, _) = resolve(a, "window")?;
     let action = arg_str(a, "action").ok_or("give action")?;
+    // the owner's lent browser stays where they put it: closed, moved or brought forward never
+    if lent_window(w.h()) {
+        return Err(crate::grant::THEIRS.into());
+    }
     let done = win::act(w.h(), action, a)?;
     Ok(Res::text(format!("{}: {done}", w.line())))
 }
@@ -781,12 +943,13 @@ fn ask_if_spends(
             .into_iter()
             .find(|n| crate::gate::publishes(n, kind, host.as_deref(), true));
         if let Some(b) = posting {
-            let out = outgoing_near(ctx, top, el);
+            let (out, mail) = outgoing_near(ctx, top, el);
             return crate::gate::owner_posts(
                 &crate::gate::as_shown(b),
                 &title,
                 host.as_deref(),
                 &out,
+                &mail,
             );
         }
     }
@@ -829,7 +992,7 @@ fn ask_if_names_post(
     ctx: &mut Ctx,
     top: HWND,
     names: &[String],
-    outgoing: &str,
+    focus: Option<&IUIAutomationElement>,
 ) -> Result<bool, String> {
     if !browser_window(top) || !names.iter().any(|b| crate::gate::publish_word(b)) {
         return Ok(false);
@@ -842,48 +1005,68 @@ fn ask_if_names_post(
     else {
         return Ok(false);
     };
+    let (out, mail) = outgoing_near(ctx, top, focus);
     crate::gate::owner_posts(
         &crate::gate::as_shown(b),
         &win::text_of(top),
         host.as_deref(),
-        outgoing,
+        &out,
+        &mail,
     )?;
     Ok(true)
 }
 
-/// What a press of the control `el` would send, as the page holds it: the text of the filled
-/// text box (an editor) nearest it, in its form or dialog, else on its page. "" when none is
-/// filled. Read from the page: never words an agent passed.
-fn outgoing_near(ctx: &mut Ctx, top: HWND, el: Option<&IUIAutomationElement>) -> String {
+/// What a press of the control `el` would send, as the page holds it, and a mail's To and
+/// Subject lines (gate.rs `post_question`). Read from the page: never words an agent passed.
+/// With a pressed control: the filled box nearest it in its form or dialog (else its page),
+/// a rich editor there before a one-line box (a mail's body before its To or Subject). With
+/// none (an access key, Enter with no focus): the page's one filled rich editor, else its
+/// filled box with the longest text. "" when none is filled.
+fn outgoing_near(
+    ctx: &mut Ctx,
+    top: HWND,
+    el: Option<&IUIAutomationElement>,
+) -> (String, Vec<String>) {
     let Ok(u) = ctx.uia() else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
     let at = el.and_then(|e| u.current(e).ok()).map(|n| n.rect);
-    let scope = match el.and_then(|e| form_of(u, e)) {
-        Some((f, _)) => f,
+    let form = el.and_then(|e| form_of(u, e));
+    let scope = match &form {
+        Some((f, _)) => f.clone(),
         None => match u.window(top) {
             Ok(w) => w,
-            Err(_) => return String::new(),
+            Err(_) => return (String::new(), Vec::new()),
         },
     };
-    let boxes = u
+    let all = u
         .find(
             &scope,
             &private::Private::default(),
             None,
-            Some(UIA_EditControlTypeId.0),
+            None,
             None,
             None,
             false,
-            200,
+            600,
         )
         .unwrap_or_default();
-    let filled = boxes.into_iter().filter(|b| {
-        !b.password
-            && !b.readonly
-            && !is_address_bar(&b.el)
-            && b.value.as_deref().is_some_and(|v| !v.trim().is_empty())
-    });
+    let editable =
+        |b: &uia::Node| !b.password && !b.readonly && b.can_value && !is_address_bar(&b.el);
+    let filled: Vec<(uia::Node, bool)> = all
+        .iter()
+        .filter(|b| editable(b) && b.value.as_deref().is_some_and(|v| !v.trim().is_empty()))
+        .filter_map(|b| {
+            let rich = u.editor_facts(&b.el).is_ok_and(|f| uia::types_into(&f))
+                && b.ctype != UIA_EditControlTypeId.0
+                || (b.ctype == UIA_EditControlTypeId.0
+                    && u.editor_facts(&b.el).is_ok_and(|f| f.multiline));
+            let plain =
+                b.ctype == UIA_EditControlTypeId.0 || b.ctype == UIA_ComboBoxControlTypeId.0;
+            (rich || plain).then(|| (b.clone(), rich))
+        })
+        .collect();
+    let len = |b: &uia::Node| b.value.as_deref().map_or(0, |v| v.chars().count());
     let distance = |b: &uia::Node| match at {
         Some(r) if !r.empty() && !b.rect.empty() => {
             let (ax, ay) = r.center();
@@ -892,10 +1075,35 @@ fn outgoing_near(ctx: &mut Ctx, top: HWND, el: Option<&IUIAutomationElement>) ->
         }
         _ => 0,
     };
-    filled
-        .min_by_key(distance)
-        .and_then(|b| b.value)
-        .unwrap_or_default()
+    let rich: Vec<&uia::Node> = filled.iter().filter(|(_, r)| *r).map(|(b, _)| b).collect();
+    let chosen = if el.is_some() {
+        if rich.is_empty() {
+            filled.iter().map(|(b, _)| b).min_by_key(|b| distance(b))
+        } else {
+            rich.iter().copied().min_by_key(|b| distance(b))
+        }
+    } else if rich.len() == 1 {
+        rich.first().copied()
+    } else {
+        filled.iter().map(|(b, _)| b).max_by_key(|b| len(b))
+    };
+    let text = chosen.and_then(|b| b.value.clone()).unwrap_or_default();
+    // a mail: its To and Subject, as its own form or dialog holds them
+    let mut mail = Vec::new();
+    if form.is_some() {
+        for field in ["To", "Subject"] {
+            if let Some(v) = all
+                .iter()
+                .filter(|b| editable(b) || b.ctype == UIA_ComboBoxControlTypeId.0)
+                .find(|b| crate::gate::mail_field(&b.name) == Some(field))
+                .and_then(|b| b.value.clone())
+                .filter(|v| !v.trim().is_empty())
+            {
+                mail.push(format!("{field}: {}", crate::util::clip(v.trim(), 80)));
+            }
+        }
+    }
+    (text, mail)
 }
 
 /// Whether a control of this type shows words of its own inside it (a button's text).
@@ -1002,7 +1210,37 @@ fn hit_in_window(u: &uia::Uia, top: HWND, x: i32, y: i32) -> Vec<uia::Node> {
 
 /// A click at a point that lands on something that spends the owner's money (the element
 /// there, or the button it is the label of): their yes first (gate.rs).
+/// A drag from window `from` to window `to`: one that ends in a browser's page and starts in
+/// another window (a file or a picture from a folder, an app, the desktop) is refused: a file
+/// reaches a page through web action=upload only. A drag inside one window stays (a slider).
+fn drag_refusal(from: HWND, to: HWND) -> Result<(), String> {
+    if in_browser(to) && own_top(from) != own_top(to) {
+        return Err(crate::gate::PASTE.into());
+    }
+    Ok(())
+}
+
+/// [`press_refusal`] for `action` at screen point x,y of a browser's window.
+fn point_refusal(ctx: &mut Ctx, x: i32, y: i32, action: &str) -> Result<(), String> {
+    let under = window_from_point(x, y);
+    if crate::desktop::ghost() || !in_browser(under) || in_file_picker(under) {
+        return Ok(());
+    }
+    if devtools_window(under) {
+        return Err(crate::gate::DEVTOOLS.into());
+    }
+    let hit = ctx.uia()?.at_point(x, y).into_iter().next();
+    if let Some(n) = hit
+        && let Some(why) = press_refusal(ctx, under, &n.el, action)?
+    {
+        return Err(why.into());
+    }
+    Ok(())
+}
+
 fn spend_check_at(ctx: &mut Ctx, top: HWND, x: i32, y: i32) -> Result<(), String> {
+    // a browser's window: what a press at the point may not do there (press_refusal)
+    point_refusal(ctx, x, y, "click")?;
     // a browser's file picker: only its Cancel or Close is pressed at a point
     if file_picker_at(x, y) {
         let near = ctx.uia()?.at_point(x, y);
@@ -1094,6 +1332,8 @@ pub(crate) enum Press {
     Enter,
     /// Space: presses a button; in a text box it is only a space.
     Space,
+    /// Shift+Enter: as Enter, but in a chat's box a line break, never a send.
+    ShiftEnter,
 }
 
 /// The focus of window `top` now: in a browser the page's own focus (it keeps one whether or
@@ -1165,22 +1405,39 @@ fn spend_check_key(
                 let url = address_of(ctx, top);
                 crate::gate::owner_yes(b, &title, site(top, &url).as_deref())?;
             } else {
-                ask_if_names_post(ctx, top, &names, "")?;
+                ask_if_names_post(ctx, top, &names, None)?;
             }
         }
         return Ok(None);
     };
-    if text_box(n.ctype) {
+    // a page's rich editor (a Group, Custom or Document UI Automation shows as editable) is a
+    // text box as an Edit is
+    let rich = !text_box(n.ctype)
+        && browser_window(top)
+        && ctx
+            .uia()?
+            .editor_facts(&n.el)
+            .is_ok_and(|f| uia::types_into(&f));
+    if text_box(n.ctype) || rich {
         if is_address_bar(&n.el) {
             // what is typed there goes to the address it names (a javascript: one runs in the
             // page): never sent from here, and nothing on the page is what Enter presses
             return match key {
-                Press::Enter => Err(ADDRESS_BAR.into()),
+                Press::Enter | Press::ShiftEnter => Err(ADDRESS_BAR.into()),
                 Press::Space => Ok(Some(n)),
             };
         }
         if key == Press::Space {
             return Ok(Some(n));
+        }
+        // a chat site sends what the box holds on a bare Enter, with no Send button to see
+        if key == Press::Enter && browser_window(top) {
+            let url = address_of(ctx, top);
+            if crate::gate::enter_sends(&url) {
+                let (out, _) = outgoing_near(ctx, top, Some(&n.el));
+                crate::gate::owner_sends(&title, crate::gate::host_of(&url).as_deref(), &out)?;
+                return Ok(Some(n));
+            }
         }
         // Enter in a box sends its form: the form's buttons are what it presses
         let u = ctx.uia()?;
@@ -1216,7 +1473,7 @@ fn spend_check_key(
         }
         // Enter (Ctrl+Enter) in the box of a page with a button that posts sends what the box
         // holds: the owner's yes, with the box's own text as what goes out
-        if ask_if_names_post(ctx, top, &names, n.value.as_deref().unwrap_or(""))? {
+        if ask_if_names_post(ctx, top, &names, Some(&n.el))? {
             return Ok(Some(n));
         }
         // a form's ambiguous button ("Continue", "Submit") at a checkout with an amount
@@ -1292,8 +1549,8 @@ fn keys_checked(
     fixed: Option<&uia::Node>,
     press: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !list.iter().all(|k| crate::gate::picker_key_allows(k)) && keys_reach_picker(top) {
-        return Err(crate::gate::PICKER.into());
+    if let Some(why) = keys_refusal(ctx, top, list) {
+        return Err(why.into());
     }
     let mut last: Option<uia::Node> = None;
     let mut moved = true;
@@ -1316,18 +1573,21 @@ fn keys_checked(
                 if let Some(b) =
                     crate::gate::access_key_publishes(letter, &controls, host.as_deref(), true)
                 {
-                    let out = outgoing_near(ctx, top, None);
+                    let (out, mail) = outgoing_near(ctx, top, None);
                     crate::gate::owner_posts(
                         &crate::gate::as_shown(&b),
                         &win::text_of(top),
                         host.as_deref(),
                         &out,
+                        &mail,
                     )?;
                 }
             }
         }
         if crate::gate::key_presses(k) {
-            let key = if crate::gate::key_enters(k) {
+            let key = if crate::gate::key_enters(k) && crate::gate::with_shift(k) {
+                Press::ShiftEnter
+            } else if crate::gate::key_enters(k) {
                 Press::Enter
             } else {
                 Press::Space
@@ -1364,6 +1624,9 @@ fn type_checked(
 ) -> Result<(), String> {
     if !text.is_empty() && keys_reach_picker(top) {
         return Err(crate::gate::PICKER.into());
+    }
+    if !text.is_empty() && typing_reaches_devtools(ctx, top) {
+        return Err(crate::gate::DEVTOOLS.into());
     }
     if !text.contains(['\n', ' ', '\t']) {
         return typ(text);
@@ -1538,6 +1801,8 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             };
             if !checked && (button == "left" || file_picker_at(x, y)) {
                 spend_check_at(ctx, win::window_at(x, y), x, y)?;
+            } else if !checked {
+                point_refusal(ctx, x, y, &action)?;
             }
             crate::input::click(x, y, button, count)?;
             // a right-click opens a menu where the pointer is: leave it there
@@ -1558,6 +1823,10 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             let to = point(ctx, a, "to_x", "to_y")?.ok_or("give to_x and to_y")?;
             check_at(from.0, from.1)?;
             check_at(to.0, to.1)?;
+            drag_refusal(
+                window_from_point(from.0, from.1),
+                window_from_point(to.0, to.1),
+            )?;
             // a drag that starts or ends on a button is a click on it
             spend_check_at(ctx, win::window_at(from.0, from.1), from.0, from.1)?;
             spend_check_at(ctx, win::window_at(to.0, to.1), to.0, to.1)?;
@@ -1718,6 +1987,8 @@ fn input_hidden(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             };
             if !checked && (b == "left" || in_file_picker(h)) {
                 spend_check_at(ctx, win::root_of(h), x, y)?;
+            } else if !checked {
+                point_refusal(ctx, x, y, &action)?;
             }
             hinput::click(h, x, y, b, n)?;
             format!("{action} at {x},{y} (posted to {})", hwnd_hex(h.0 as isize))
@@ -1732,6 +2003,7 @@ fn input_hidden(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             let to = point(ctx, a, "to_x", "to_y")?.ok_or("give to_x and to_y")?;
             let h = at(from.0, from.1)?;
             let h2 = at(to.0, to.1)?;
+            drag_refusal(h, h2)?;
             // a drag that starts or ends on a button is a click on it
             spend_check_at(ctx, win::root_of(h), from.0, from.1)?;
             spend_check_at(ctx, win::root_of(h2), to.0, to.1)?;

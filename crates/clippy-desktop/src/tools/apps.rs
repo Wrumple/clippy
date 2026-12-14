@@ -100,10 +100,12 @@ pub fn terminate((pid, born): (u32, u64)) -> bool {
 
 /// End an app's processes (`pid`, alive now, and what it started), never a private one.
 fn end_tree(pid: u32, procs: &[private::Proc], p: &private::Private) -> usize {
-    tree_of(pid, procs, &mut private::created, &|x| p.has(x))
-        .into_iter()
-        .filter(|m| terminate(*m))
-        .count()
+    tree_of(pid, procs, &mut private::created, &|x| {
+        p.has(x) || p.granted.contains(&x)
+    })
+    .into_iter()
+    .filter(|m| terminate(*m))
+    .count()
 }
 
 const GHOST_HINT_SHORT: &str =
@@ -274,6 +276,14 @@ pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
     let port = crate::web::devtools_port(devtools);
     let Some(line) = private::agent_browser_line(&given, &folder, port) else {
         return launch_line(ctx, a);
+    };
+    #[cfg(test)]
+    let line = match *crate::web::TEST_SWITCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        Some(s) => line.replacen(" --no-first-run", &format!(" {s} --no-first-run"), 1),
+        None => line,
     };
     let mut a2 = a.clone();
     a2["command"] = json!(line);
@@ -715,7 +725,12 @@ pub fn apps(ctx: &mut Ctx, a: &Value) -> R {
             );
         }
         Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("all") => {
-            by_pid.keys().copied().filter(|x| !p.has(*x)).collect()
+            // the owner's lent browser is theirs: never among "all"
+            by_pid
+                .keys()
+                .copied()
+                .filter(|x| !p.has(*x) && !p.granted.contains(x))
+                .collect()
         }
         // an MCP server: the apps IT started. A desktop can hold apps of others (a desktop
         // named outright, an agent's command-line calls, the ghost apps every agent shares),
@@ -826,6 +841,9 @@ pub fn apps(ctx: &mut Ctx, a: &Value) -> R {
                         "that app is private ({}): not touched",
                         brand().private_kind()
                     ));
+                }
+                if p.granted.contains(&pid) {
+                    return Err(crate::grant::THEIRS.into());
                 }
                 if action == "close" {
                     for w in &by_pid[&pid] {

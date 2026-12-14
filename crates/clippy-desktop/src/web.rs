@@ -216,8 +216,14 @@ fn place(p: &private::Private) -> (Place, Vec<(u32, u64)>) {
     if pids.is_empty() {
         return (Place::Nowhere, pids);
     }
-    if let Some(w) = windows_of(&pids, p).into_iter().next() {
-        return (Place::Here(w), pids);
+    // its developer tools' own window is never the page's
+    let mut ws = windows_of(&pids, p);
+    let at = ws
+        .iter()
+        .position(|w| !crate::tools::run::devtools_window(w.h()))
+        .unwrap_or(0);
+    if at < ws.len() {
+        return (Place::Here(ws.swap_remove(at)), pids);
     }
     let there = on_owner_desktop(|| !windows_of(&pids, &private::scan()).is_empty());
     if there == Some(true) {
@@ -542,7 +548,7 @@ enum Site {
 const NOT_LENT: &str = "web window= works on the owner's own browser while they lend it (window action=ask_owner window=<its handle> desktop=real first); any other page is web without window, in clippy's own browser";
 
 /// What `close` and `close_tab` answer on the owner's browser.
-const THEIRS: &str = "the owner's own tabs and windows are theirs: clippy never closes them (close and close_tab are for clippy's own browser)";
+use crate::grant::THEIRS;
 
 /// The browser a call names: `window=` (the owner's own, lent: only with desktop=real, in an
 /// MCP session), else clippy's own on the hidden desktop.
@@ -561,6 +567,9 @@ fn site_of(ctx: &Ctx, a: &Value) -> Result<Site, String> {
     let p = private::scan();
     // a private window answers with the private refusal (and the way to ask for it)
     let w = win::resolve(want, &p)?;
+    if crate::tools::run::devtools_window(w.h()) {
+        return Err(crate::gate::DEVTOOLS.into());
+    }
     if p.granted.contains(&w.pid) {
         Ok(Site::Lent(w.hwnd))
     } else {
@@ -571,6 +580,15 @@ fn site_of(ctx: &Ctx, a: &Value) -> Result<Site, String> {
 /// The window of `site` now: clippy's on this desktop, or the lent window while the owner's
 /// grant holds (looked at again at every step: a grant that has run out ends the work there).
 fn window_of(site: Site, p: &private::Private) -> Result<Win, String> {
+    let w = window_of_site(site, p)?;
+    // a browser's developer tools run what is typed there in the page, signed in
+    if crate::tools::run::devtools_window(w.h()) {
+        return Err(crate::gate::DEVTOOLS.into());
+    }
+    Ok(w)
+}
+
+fn window_of_site(site: Site, p: &private::Private) -> Result<Win, String> {
     match site {
         Site::Own => window_here(p),
         Site::Lent(h) => {
@@ -930,6 +948,13 @@ fn fill(ctx: &mut Ctx, a: &Value, site: Site) -> R {
     if crate::tools::run::is_address_bar(&el) {
         return Err(crate::tools::run::ADDRESS_BAR.into());
     }
+    // a docked pane of the browser's developer tools runs what is typed in the page
+    if u.page_of(&el)
+        .as_deref()
+        .is_some_and(crate::gate::devtools_url)
+    {
+        return Err(crate::gate::DEVTOOLS.into());
+    }
     let done = if crate::tools::run::typed_box(ctx, w.h(), &el)? {
         crate::tools::run::type_into(ctx, w.h(), &el, &value, true)?
     } else {
@@ -1055,7 +1080,7 @@ fn upload(ctx: &mut Ctx, a: &Value, site: Site) -> R {
         clip(&names, 200)
     );
     then_read(ctx, a, site, &lead, move |ctx, w| {
-        let guard = Dialogs::now(w.pid);
+        let guard = Dialogs::now(w.pid, w.hwnd);
         let done = crate::tools::run::act(ctx, &json!({"action": "click", "ref": r}))?;
         if done.error {
             return Err(crate::tools::text_of(&done));
@@ -1100,13 +1125,20 @@ fn upload_files(a: &Value) -> Result<Vec<(std::path::PathBuf, crate::gate::Uploa
     let mut out: Vec<(std::path::PathBuf, crate::gate::Upload)> = Vec::new();
     for g in given {
         let g = g.trim().trim_matches('"').to_string();
-        let path = std::path::PathBuf::from(&g);
-        if !path.is_absolute() {
-            return Err(format!("{g}: give the full path (C:\\...)"));
+        // nothing on the disk is touched for a path that is not a plain local one
+        if let Some(why) = crate::gate::upload_path_refusal(&g) {
+            return Err(why);
         }
-        if g.contains(['"', '*', '?', '<', '>', '|']) {
-            return Err(format!("{g}: not a file's path"));
+        local_drive(&g)?;
+        // the file it really is (a link or junction followed), asked about by that name
+        let real = std::fs::canonicalize(&g).map_err(|_| format!("{g}: no such file"))?;
+        let shown = real.display().to_string();
+        let shown = shown.strip_prefix("\\\\?\\").unwrap_or(&shown).to_string();
+        if let Some(why) = crate::gate::upload_path_refusal(&shown) {
+            return Err(format!("{g}: it leads to {shown}: {why}"));
         }
+        local_drive(&shown)?;
+        let path = std::path::PathBuf::from(&shown);
         let md = std::fs::metadata(&path).map_err(|_| format!("{g}: no such file"))?;
         if !md.is_file() {
             return Err(format!("{g}: a folder, not a file"));
@@ -1137,6 +1169,38 @@ fn upload_files(a: &Value) -> Result<Vec<(std::path::PathBuf, crate::gate::Uploa
     Ok(out)
 }
 
+/// A switch a live test adds to clippy's browser's command line (its developer tools open).
+/// Tests only.
+#[cfg(test)]
+pub static TEST_SWITCH: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Several files as one File name entry of a file dialog: each full path in quotes (pure).
+fn many_entry(files: &[(std::path::PathBuf, crate::gate::Upload)]) -> String {
+    files
+        .iter()
+        .map(|(p, _)| format!("\"{}\"", p.display()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Ok when `path` (a drive letter's: gate.rs `upload_path_refusal` passed it) is on a fixed or
+/// removable drive of this PC: not a network, CD or RAM drive.
+fn local_drive(path: &str) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let root: String = path.chars().take(3).collect();
+    let w = crate::util::wide(&root);
+    // SAFETY: a NUL-terminated root path.
+    let kind = unsafe { GetDriveTypeW(windows::core::PCWSTR(w.as_ptr())) };
+    // DRIVE_REMOVABLE 2, DRIVE_FIXED 3
+    if matches!(kind, 2 | 3) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{path}: not on a drive of this PC's own (a network, CD or RAM drive): copy it to one first"
+        ))
+    }
+}
+
 /// The processes of the browser whose window belongs to `pid`: its file dialog may be shown by
 /// one of its own children.
 fn browser_tree(pid: u32) -> Vec<u32> {
@@ -1153,20 +1217,30 @@ fn browser_tree(pid: u32) -> Vec<u32> {
 /// look: Edge opens its file dialog in a process it starts for it, after the press.
 struct Dialogs {
     browser: u32,
+    /// The browser window pressed in: only dialogs it owns (a file dialog, its messages) are
+    /// the press's.
+    window: isize,
     before: Vec<isize>,
 }
 
 impl Dialogs {
-    fn now(browser: u32) -> Dialogs {
+    fn now(browser: u32, window: isize) -> Dialogs {
         let before = dialogs_of(&browser_tree(browser));
-        Dialogs { browser, before }
+        Dialogs {
+            browser,
+            window,
+            before,
+        }
     }
 
-    /// The new ones, front to back.
+    /// The new ones the pressed window owns, front to back.
     fn new_ones(&self) -> Vec<isize> {
         dialogs_of(&browser_tree(self.browser))
             .into_iter()
-            .filter(|h| !self.before.contains(h))
+            .filter(|h| {
+                !self.before.contains(h)
+                    && win::root_of(HWND(*h as *mut _)).0 as isize == self.window
+            })
             .collect()
     }
 }
@@ -1226,23 +1300,9 @@ fn choose(
     };
     match files {
         [(path, _)] => put(&path.display().to_string())?,
-        many => {
-            // the folder first (the dialog goes there), then the names
-            put(&many[0].1.folder)?;
-            let until = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(80));
-                if crate::hinput::text_length(name_box) == Some(0) {
-                    break;
-                }
-            }
-            let names = many
-                .iter()
-                .map(|(_, f)| format!("\"{}\"", f.name))
-                .collect::<Vec<_>>()
-                .join(" ");
-            put(&names)?;
-        }
+        // several: each by its full path, quoted, in one entry: no name is typed against a
+        // folder the dialog happens to show
+        many => put(&many_entry(many))?,
     }
     let gone = crate::wait::until(
         Duration::from_secs(5),
@@ -1298,6 +1358,47 @@ fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several files go to the dialog as one entry of full quoted paths; an upload's path that
+    /// is a network or device one, a shortcut or a relative one is refused before the disk is
+    /// touched (no such server or file exists).
+    #[test]
+    fn several_files_are_one_entry_of_full_paths_and_a_network_path_is_never_opened() {
+        let f = |p: &str, n: &str| {
+            (
+                std::path::PathBuf::from(p),
+                crate::gate::Upload {
+                    name: n.into(),
+                    size: 1,
+                    folder: String::new(),
+                },
+            )
+        };
+        assert_eq!(
+            many_entry(&[f(r"C:\x\a.jpg", "a.jpg"), f(r"C:\x\b c.png", "b c.png")]),
+            r#""C:\x\a.jpg" "C:\x\b c.png""#
+        );
+        for (p, says) in [
+            (
+                r"\\clippy-no-such-server\share\a.jpg",
+                "a network or device path",
+            ),
+            (
+                "//clippy-no-such-server/share/a.jpg",
+                "a network or device path",
+            ),
+            (r"C:\clippy-no-such-folder\a.lnk", "a shortcut"),
+            ("a.jpg", "give the full path"),
+        ] {
+            let e = upload_files(&serde_json::json!({ "file": p })).unwrap_err();
+            assert!(e.contains(says), "{p}: {e}");
+        }
+        let e = upload_files(
+            &serde_json::json!({ "files": [r"C:\clippy-no-such-folder\a.jpg", r"\\h\s\b.jpg"] }),
+        )
+        .unwrap_err();
+        assert!(e.contains("no such file") || e.contains("network"), "{e}");
+    }
 
     #[test]
     fn an_address_is_a_page_and_one_word_on_a_command_line() {
@@ -1719,6 +1820,39 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
             json!({"action": "fill", "window": win, "ref": ed, "value": "from the lent window"}),
         );
         assert_eq!(t, "typed 20 characters");
+        // W1: the lent window is never closed, moved or brought forward, its process never
+        // ended, and no key that closes it or a tab of it reaches it
+        for (tool, a) in [
+            ("window", json!({"window": win, "action": "close"})),
+            ("window", json!({"window": win, "action": "minimize"})),
+            ("window", json!({"window": win, "action": "focus"})),
+            (
+                "window",
+                json!({"window": win, "action": "move", "rect": [0, 0, 800, 600]}),
+            ),
+            ("apps", json!({"action": "close", "app": bpid})),
+            ("apps", json!({"action": "stop", "app": bpid})),
+            (
+                "act",
+                json!({"ref": ed, "action": "keys", "keys": ["ctrl+w"]}),
+            ),
+            (
+                "act",
+                json!({"ref": ed, "action": "keys", "keys": ["Alt+F4"]}),
+            ),
+            (
+                "input",
+                json!({"window": win, "action": "keys", "keys": ["ctrl+shift+t"]}),
+            ),
+        ] {
+            let mut a = a;
+            a["desktop"] = json!(D);
+            let r = tools::call(&mut ctx, tool, a.clone());
+            let t = tools::text_of(&r);
+            assert!(r.error && t == crate::grant::THEIRS, "{tool} {a}: {t}");
+        }
+        let alive = crate::desktop::on_desktop(D, || window_here(&private::scan()).is_ok());
+        assert_eq!(alive, Some(true), "the lent browser is still there");
         for action in ["close", "close_tab"] {
             let (t, e) = go(&mut ctx, json!({"action": action, "window": win}));
             assert!(e && t.contains("never closes"), "{action}: {t}");
@@ -1726,6 +1860,12 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         owners().clear();
         let (t, e) = go(&mut ctx, json!({"action": "read", "window": win}));
         assert!(e && t.contains("while they lend it"), "no longer lent: {t}");
+
+        // W2: a drag from another window into the page is refused; one inside the page is not
+        drag_from_another_window_is_refused(&mut ctx, hwnd);
+        // W1: the developer tools: their keys refused, and once opened (by the test, not a
+        // tool) every tool refuses them
+        devtools_are_refused(&mut ctx, hwnd, &ed);
 
         // what a Chromium window does with keys while another window of its desktop is active
         probe_background_keys(&mut ctx, hwnd, &ed, &chat);
@@ -1771,6 +1911,15 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         let r = tools::call(ctx, "act", a);
         assert!(!r.error, "the page's control: {}", tools::text_of(&r));
         let dlg = new_dialog(ctx, &before);
+        // fails closed: the picker from the moment it appears, before its boxes are built
+        let (early, had_box) = crate::desktop::on_desktop(D, || {
+            let h = HWND(dlg as *mut _);
+            let had = crate::hinput::dialog_box(h, 1148).is_some();
+            (crate::tools::run::file_picker(h), had)
+        })
+        .unwrap();
+        eprintln!("web live: the picker at once: {early} (its File name box there yet: {had_box})");
+        assert!(early, "a browser's dialog with no box yet is the picker");
         let picker = crate::desktop::on_desktop(D, || {
             let h = HWND(dlg as *mut _);
             // the box is there once the dialog has built itself
@@ -1875,6 +2024,206 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// A point in window `h` that this desktop shows as that window's (nothing above it),
+    /// looked for on a grid inside its rect.
+    fn point_of(h: isize, avoid: Option<isize>) -> Option<(i32, i32)> {
+        crate::desktop::on_desktop(D, || {
+            let r = win::outer_of(HWND(h as *mut _));
+            let (w, ht) = (r.r - r.l, r.b - r.t);
+            for fy in [0.5f32, 0.75, 0.9, 0.3] {
+                for fx in [0.5f32, 0.8, 0.2, 0.9] {
+                    let (x, y) = (r.l + (w as f32 * fx) as i32, r.t + (ht as f32 * fy) as i32);
+                    let at = win::window_at(x, y).0 as isize;
+                    if at == h && avoid.is_none_or(|a| a != at) {
+                        return Some((x, y));
+                    }
+                }
+            }
+            None
+        })
+        .flatten()
+    }
+
+    fn drag_from_another_window_is_refused(ctx: &mut Ctx, browser: isize) {
+        let tw = crate::testkit::TestWindow::open("clippy drag source", Some(D), 0);
+        let from = point_of(tw.main, None);
+        let to = point_of(browser, Some(tw.main));
+        let (Some(from), Some(to)) = (from, to) else {
+            eprintln!("web live: drag not tried: no free point (from {from:?}, to {to:?})");
+            return;
+        };
+        let a = json!({"action": "drag", "x": from.0, "y": from.1, "to_x": to.0, "to_y": to.1, "desktop": D});
+        let r = tools::call(ctx, "input", a);
+        let t = tools::text_of(&r);
+        assert!(
+            r.error && t == crate::gate::PASTE,
+            "a drag into the page: {t}"
+        );
+        drop(tw);
+        if let Some(to2) = point_of(browser, None)
+            && let Some(from2) = point_of(browser, None).map(|(x, y)| (x - 20, y))
+        {
+            let a = json!({"action": "drag", "x": from2.0, "y": from2.1, "to_x": to2.0, "to_y": to2.1, "desktop": D});
+            let r = tools::call(ctx, "input", a);
+            assert!(!r.error, "a drag inside the page: {}", tools::text_of(&r));
+        }
+    }
+
+    /// F12 and the other DevTools keys are refused through act and input, and nothing opens.
+    fn devtools_are_refused(ctx: &mut Ctx, browser: isize, ed: &str) {
+        let win = crate::util::hwnd_hex(browser);
+        for (tool, a) in [
+            ("act", json!({"ref": ed, "action": "keys", "keys": ["f12"]})),
+            (
+                "act",
+                json!({"ref": ed, "action": "keys", "keys": ["ctrl+shift+i"]}),
+            ),
+            (
+                "input",
+                json!({"window": win, "action": "keys", "keys": ["Ctrl+Shift+J"]}),
+            ),
+        ] {
+            let mut a = a;
+            a["desktop"] = json!(D);
+            let r = tools::call(ctx, tool, a.clone());
+            let t = tools::text_of(&r);
+            assert!(r.error && t == crate::gate::DEVTOOLS, "{tool} {a}: {t}");
+        }
+        let f = json!({"window": win, "type": "Document", "desktop": D});
+        let found = tools::text_of(&tools::call(ctx, "find_elements", f));
+        assert!(
+            !found.contains("devtools://"),
+            "a refused key opened them: {found}"
+        );
+    }
+
+    /// clippy's browser started with its developer tools open (a switch only tests can add):
+    /// the tools' pane or window is known, and act, input and web refuse it; the page itself is
+    /// still read.
+    #[test]
+    fn devtools_open_in_clippys_browser_are_known_and_refused() {
+        if !crate::live_test::live_desktop("web devtools live")
+            || !crate::testkit::has(crate::testkit::Need::Browser, "web devtools live")
+        {
+            return;
+        }
+        let _one = crate::live_test::serial();
+        crate::util::process_setup();
+        let pid = std::process::id();
+        let _desk = crate::desktop::Desk::create(D).expect("the test's desktop");
+        let dir = std::env::temp_dir().join(format!("clippy-web-devtools-{pid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _tidy = Tidy(dir.clone());
+        *TEST_SWITCH.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("--auto-open-devtools-for-tabs");
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                *TEST_SWITCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _off = Off;
+        let page = dir.join("page.html");
+        std::fs::write(&page, PAGE).unwrap();
+        let url = format!("file:///{}", page.display().to_string().replace('\\', "/"));
+        let mut ctx = Ctx::new(false);
+        let t = ok(&mut ctx, json!({"action": "open", "url": url}));
+        assert!(t.contains("Compose"), "{t}");
+        let (hwnd, bpid) = crate::desktop::on_desktop(D, || {
+            let w = window_here(&private::scan()).expect("the browser's window");
+            (w.hwnd, w.pid)
+        })
+        .unwrap();
+        let tree = browser_tree(bpid);
+        let win = crate::util::hwnd_hex(hwnd);
+        // their own window ("DevTools - ...") or a pane of the page's window (a devtools://
+        // document), whichever this browser shows
+        let t0 = Instant::now();
+        let (mut own, mut pane) = (None, String::new());
+        while t0.elapsed() < Duration::from_secs(15) && own.is_none() && pane.is_empty() {
+            own = crate::desktop::on_desktop(D, || {
+                win::list(true, &private::scan())
+                    .into_iter()
+                    .find(|w| tree.contains(&w.pid) && crate::tools::run::devtools_window(w.h()))
+                    .map(|w| w.hwnd)
+            })
+            .flatten();
+            let f = json!({"window": win, "type": "Document", "desktop": D});
+            let found = tools::text_of(&tools::call(&mut ctx, "find_elements", f));
+            if let Some(l) = found.lines().find(|l| l.contains("devtools://")) {
+                pane = l.to_string();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        eprintln!("web devtools live: own window {own:?}; pane {pane:?}");
+        assert!(
+            own.is_some() || !pane.is_empty(),
+            "the developer tools were not found"
+        );
+        let refused = |ctx: &mut Ctx, tool: &str, a: Value| {
+            let mut a = a;
+            a["desktop"] = json!(D);
+            let r = tools::call(ctx, tool, a.clone());
+            let t = tools::text_of(&r);
+            assert!(r.error && t == crate::gate::DEVTOOLS, "{tool} {a}: {t}");
+        };
+        if let Some(dt) = own {
+            let w = crate::util::hwnd_hex(dt);
+            refused(
+                &mut ctx,
+                "act",
+                json!({"window": w, "type": "Document", "action": "read"}),
+            );
+            refused(
+                &mut ctx,
+                "input",
+                json!({"window": w, "action": "type", "text": "1+1"}),
+            );
+            refused(
+                &mut ctx,
+                "input",
+                json!({"window": w, "action": "keys", "keys": ["enter"]}),
+            );
+            refused(&mut ctx, "web", json!({"action": "read", "window": w}));
+        }
+        if !pane.is_empty() {
+            let r = pane
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            refused(&mut ctx, "act", json!({"ref": r, "action": "click"}));
+            refused(&mut ctx, "act", json!({"ref": r, "action": "read"}));
+            refused(
+                &mut ctx,
+                "web",
+                json!({"action": "fill", "ref": r, "value": "1+1"}),
+            );
+            // a click at a point of the pane, through input
+            let rect: Vec<i32> = pane
+                .rsplit_once('[')
+                .and_then(|(_, r)| r.split_once(']'))
+                .map(|(r, _)| {
+                    r.split([',', ' ', 'x'])
+                        .filter_map(|n| n.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let [x, y, w, h] = rect[..] {
+                let (cx, cy) = (x + w / 2, y + h / 2);
+                refused(
+                    &mut ctx,
+                    "input",
+                    json!({"action": "click", "x": cx, "y": cy}),
+                );
+            }
+        }
+        // the page itself is still read
+        let t = ok(&mut ctx, json!({"action": "read"}));
+        assert!(t.contains("Compose"), "{t}");
+        let _ = ok(&mut ctx, json!({"action": "close"}));
     }
 
     /// Another window of the test's made active on the browser's desktop; then posted

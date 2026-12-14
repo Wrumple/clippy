@@ -225,21 +225,30 @@ private apps can never be lent.
   task, not by habit.
 - Typing there needs that window in front. clippy never takes your keyboard, pointer or
   foreground for it.
-- Your tabs are yours: a page the agent opens goes in a new tab, and it never closes one.
+- Your tabs and windows are yours: a page the agent opens goes in a new tab, and no clippy tool
+  closes, ends, moves or brings forward that browser.
 
 **The three questions.** Each is a box on your screen that only your own click answers.
 
 | Before | The box shows |
 |---|---|
 | A press that spends | The button and the site |
-| A press that posts or sends as you | The button, the site and the text about to go out |
+| A press that posts or sends as you | The button, the site and the text about to go out (a mail's To and Subject too) |
+| Enter on a chat site (Discord, Slack, WhatsApp and others) | The site and the message |
 | A file going up to a site | The file's name, size and folder, and the site |
 
-`clippy asks` lists them. `clippy asks post off` and `clippy asks upload off` turn those two off.
-Only you can do that, from your own terminal: an agent's shell is refused. The spend question has
-no off switch.
+A long text shows its start, its end and its length. A No holds for 5 minutes for that same
+question. A file or a picture reaches a page only through `web action=upload`: a drag from
+another window and a paste of a copied file are refused. A browser's developer tools are off
+limits, because script typed there would press anything unasked.
 
-**Know the limits.** Sites have rules about automation, and a site can limit an account that
+`clippy asks` lists them. `clippy asks post off` and `clippy asks upload off` turn those two off.
+Only you can do that, from your own terminal (Windows Terminal or PowerShell): an agent's shell,
+a script and an editor's terminal are refused. The spend question has no off switch.
+
+**Know the limits.** The questions guard against a mistaken or misled agent using clippy's own
+tools. They are not a wall against a program that sets out to get round them: an agent that also
+has a shell can do more than clippy lets it. Sites have rules about automation, and a site can limit an account that
 posts through a driven browser. clippy goes at a person's pace and never solves a human check,
 but that risk is yours. The questions know a button by its words, on the sites and in the
 languages they carry; a site can word one differently.

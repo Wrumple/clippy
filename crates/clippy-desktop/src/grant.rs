@@ -28,6 +28,10 @@ use std::time::{Duration, Instant};
 
 /// How long a yes lends the browser.
 pub const LENT_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// What clippy says when it would close, end, move or bring forward the owner's lent browser,
+/// or one of its tabs: it is theirs, as they left it.
+pub const THEIRS: &str = "the owner's own browser is theirs: clippy never closes or ends its windows, tabs or processes, and never moves or brings forward its windows (close, close_tab, apps close|stop and window actions are for clippy's own browser)";
 /// How long a no holds: the same browser is not asked about again before then.
 pub const NO_HOLDS: Duration = Duration::from_secs(5 * 60);
 

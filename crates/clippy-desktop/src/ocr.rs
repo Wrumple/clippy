@@ -486,14 +486,29 @@ mod tests {
         crate::util::process_setup();
         let page = crate::testkit::TextPage::open(D);
         let h = crate::util::hwnd_hex(page.main);
-        let img = std::thread::spawn(move || {
-            crate::desktop::Desk::open(D).unwrap().enter().unwrap();
-            crate::tools::run::frame(&serde_json::json!({ "window": h })).unwrap()
-        })
-        .join()
-        .unwrap();
+        let frame = |h: String| {
+            std::thread::spawn(move || {
+                crate::desktop::Desk::open(D).unwrap().enter().unwrap();
+                crate::tools::run::frame(&serde_json::json!({ "window": h })).unwrap()
+            })
+            .join()
+            .unwrap()
+        };
         let origin = (700, -300);
-        let one = read_at(&img, origin, 1.0, 1.0, None).unwrap();
+        // the page paints in its own time (under load, after a first frame): wait until its
+        // last line is in the picture
+        let t0 = std::time::Instant::now();
+        let (img, one) = loop {
+            let img = frame(h.clone());
+            let one = read_at(&img, origin, 1.0, 1.0, None).unwrap();
+            let whole = one
+                .iter()
+                .any(|l| l.words.iter().any(|w| w.text.contains("nothing")));
+            if whole || t0.elapsed() > std::time::Duration::from_secs(5) {
+                break (img, one);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         let two = read_at(&img, origin, 1.0, 2.0, None).unwrap();
         let words = |ls: &[Line]| {
             ls.iter()
