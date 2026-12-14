@@ -319,7 +319,9 @@ impl Job {
         let with_private = Cell::new(0u32);
         let (held_moving, held_undrawn) = (Cell::new(0u32), Cell::new(0u32));
         let last: std::cell::RefCell<Option<capture::Image>> = Default::default();
-        let locked_at_start = crate::win::session_locked();
+        // only a recording of the screen ends at a lock: a window's own picture needs no screen
+        let screen = matches!(self.target, Target::Area(_));
+        let locked_at_start = !screen || crate::win::session_locked();
         let checked = Cell::new(Instant::now());
         let began = Instant::now();
         let seconds = self.ask.plan.seconds;

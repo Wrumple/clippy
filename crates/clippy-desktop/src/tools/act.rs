@@ -1745,11 +1745,9 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
     let action = arg_str(a, "action")
         .ok_or("give action")?
         .to_ascii_lowercase();
-    if win::session_locked() {
-        return Err(format!(
-            "the session is {}: no input reaches the desktop",
-            win::session_state()
-        ));
+    {
+        use crate::lockstate::{Mode, Need, check};
+        check(Mode::Real, Need::RealInput, win::state())?;
     }
     if win::attention() == "fullscreen game" && !arg_bool(a, "force").unwrap_or(false) {
         return Err("a fullscreen game is in front (the owner may be playing): not sent. Pass force if they asked for it".into());

@@ -808,12 +808,151 @@ pub fn input_desktop() -> Option<String> {
     }
 }
 
-/// "unlocked", "locked" or "screen saver".
+/// Whether this session's Remote Desktop client went away (`WTSConnectState` = disconnected).
+pub fn session_disconnected() -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSConnectState,
+        WTSDisconnected, WTSFreeMemory, WTSQuerySessionInformationW,
+    };
+    let mut buf = windows::core::PWSTR::null();
+    let mut len = 0u32;
+    // SAFETY: Windows allocates `buf` (`len` bytes), read and freed here.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            &mut buf,
+            &mut len,
+        )
+        .is_err()
+            || buf.is_null()
+        {
+            return false;
+        }
+        let state = if len as usize >= size_of::<WTS_CONNECTSTATE_CLASS>() {
+            *buf.0.cast::<WTS_CONNECTSTATE_CLASS>()
+        } else {
+            WTS_CONNECTSTATE_CLASS(-1)
+        };
+        WTSFreeMemory(buf.0.cast());
+        state == WTSDisconnected
+    }
+}
+
+/// This session's lock flag (`WTSSessionInfoEx`): Some(true) locked, Some(false) unlocked.
+pub fn session_lock_flag() -> Option<bool> {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW,
+        WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    let mut buf = windows::core::PWSTR::null();
+    let mut len = 0u32;
+    // SAFETY: Windows allocates `buf` (`len` bytes), read and freed here.
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut len,
+        )
+        .ok()?;
+        if buf.is_null() {
+            return None;
+        }
+        let out = if len as usize >= size_of::<WTSINFOEXW>() {
+            let info = &*buf.0.cast::<WTSINFOEXW>();
+            // level 1: WTS_SESSIONSTATE_LOCK 0, WTS_SESSIONSTATE_UNLOCK 1
+            match (info.Level, info.Data.WTSInfoExLevel1.SessionFlags) {
+                (1, 0) => Some(true),
+                (1, 1) => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        WTSFreeMemory(buf.0.cast());
+        out
+    }
+}
+
+/// The session's state now (lockstate.rs).
+pub fn state() -> crate::lockstate::State {
+    let disconnected = session_disconnected();
+    let desk = input_desktop();
+    let unlocked_desk = desk.as_deref().is_some_and(|n| {
+        n.eq_ignore_ascii_case("Default") || n.eq_ignore_ascii_case("Screen-saver")
+    });
+    // the lock flag is asked only when the input desktop is not the session's own
+    let flag = if disconnected || unlocked_desk { None } else { session_lock_flag() };
+    crate::lockstate::State::of(disconnected, desk.as_deref(), flag)
+}
+
+/// Whether this is a Remote Desktop session (`SM_REMOTESESSION`).
+pub fn remote_session() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    // SAFETY: a pure query.
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// "unlocked", "locked", "screen saver", "disconnected" or "secure desktop".
 pub fn session_state() -> &'static str {
-    match input_desktop().as_deref() {
-        Some(n) if n.eq_ignore_ascii_case("Default") => "unlocked",
-        Some(n) if n.eq_ignore_ascii_case("Screen-saver") => "screen saver",
-        _ => "locked",
+    state().word()
+}
+
+/// Whether process `pid` runs elevated while this one does not: Some(true) when its token says
+/// elevated, or when its token can't even be opened for a query though the process can (an
+/// administrator's process of this account refuses exactly that); None when nothing can be read.
+pub fn runs_elevated(pid: u32) -> Option<bool> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let elevated_token = |token: HANDLE| -> Option<bool> {
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        // SAFETY: a struct of the size given.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&raw mut e).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+        }
+        .ok()?;
+        Some(e.TokenIsElevated != 0)
+    };
+    // SAFETY: our own token, closed below.
+    let me = unsafe {
+        let mut t = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
+        let e = elevated_token(t);
+        let _ = CloseHandle(t);
+        e?
+    };
+    if me || pid == 0 {
+        return Some(false);
+    }
+    // SAFETY: handles opened and closed here.
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut t = HANDLE::default();
+        let opened = OpenProcessToken(p, TOKEN_QUERY, &mut t);
+        let out = match opened {
+            Ok(()) => {
+                let e = elevated_token(t);
+                let _ = CloseHandle(t);
+                e
+            }
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Some(true),
+            Err(_) => None,
+        };
+        let _ = CloseHandle(p);
+        out
     }
 }
 

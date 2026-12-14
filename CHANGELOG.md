@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Works while the PC is locked.** With the PC locked, Remote Desktop closed, a screen saver or a
+  permission prompt up, window pictures, OCR of a window, `ui_tree`, `find_elements`, `act` and
+  everything on the hidden desktop keep working. A window that draws nothing of itself is pictured
+  by Windows' window capture instead of the screen. Only a picture of the whole screen and real
+  pointer and keyboard input stop, and they say exactly why and what still works.
+- A window that runs as administrator is named as the reason clippy can't picture or drive it
+  (Windows' UIPI), and a screen copy refused in a Remote Desktop session says the client's window
+  is minimized and which setting keeps it drawing. No more "(is the session locked?)".
 - **Any browser.** `web` runs Edge, Chrome, Brave, Vivaldi, Opera, Arc and the other Chromium
   browsers, and Firefox, LibreWolf, Waterfox, Zen and Floorp, as clippy's own browser or as yours
   when you lend it. `clippy browser` lists the ones on your PC and picks one; an agent can name one

@@ -1,7 +1,8 @@
 //! Real input (SendInput): the owner's own pointer and keyboard, so it comes last - after
 //! UI Automation's patterns. The pointer is put back where the owner left it after a click
 //! (unless asked not to). Refused outright: anything aimed at a private window (a password
-//! manager, an app listed as private), and anything while the session is locked. A fullscreen game in front
+//! manager, an app listed as private), and anything while the session's screen isn't showing
+//! (locked, disconnected, a saver, the secure desktop: lockstate.rs). A fullscreen game in front
 //! refuses too unless `force` (the owner may be playing).
 
 use crate::util::Rect;
@@ -13,7 +14,11 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
     // SAFETY: an array of fully built INPUT records.
     let n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if n as usize != inputs.len() {
-        return Err("Windows blocked the input (a window running as administrator is in front, or the session is locked)".into());
+        // said by its cause: the session's state, else an administrator's window in front (UIPI)
+        let front = crate::win::foreground();
+        let pid = crate::win::pid_of(windows::Win32::Foundation::HWND(front as *mut core::ffi::c_void));
+        let elevated = front != 0 && crate::win::runs_elevated(pid) == Some(true);
+        return Err(crate::lockstate::input_blocked(crate::win::state(), elevated));
     }
     Ok(())
 }

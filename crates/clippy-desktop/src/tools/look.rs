@@ -575,13 +575,8 @@ fn screen_refusal() -> Option<String> {
     if crate::desktop::on_hidden() {
         return Some("a headless desktop has no screen to copy: take a window picture (screenshot window=...; apps lists them), or desktop=real for the owner's screen".into());
     }
-    if win::session_locked() {
-        return Some(format!(
-            "the session is {}: Windows shows no desktop to capture. A window can still be captured (screenshot window=...)",
-            win::session_state()
-        ));
-    }
-    None
+    use crate::lockstate::{Mode, Need, check};
+    check(Mode::Real, Need::ScreenPicture, win::state()).err()
 }
 
 /// A still screen picture with every private area blacked out ([`take`]).
@@ -589,7 +584,13 @@ pub(super) fn screen_image(r: Rect) -> Result<(Image, usize), String> {
     if let Some(why) = screen_refusal() {
         return Err(why);
     }
-    match take(&mut RealScreen(r), &memory_here(), r, true)? {
+    // a copy that failed is said by its cause, read now (the session may have locked between)
+    let taken = take(&mut RealScreen(r), &memory_here(), r, true)
+        .map_err(|raw| match raw.strip_prefix("screen copy: ") {
+            Some(raw) => crate::lockstate::screen_copy_failed(win::state(), raw, win::remote_session()),
+            None => raw,
+        })?;
+    match taken {
         Taken::Pic(img, n) => Ok((img, n)),
         Taken::Moving => Err(KEPT_MOVING.into()),
     }
@@ -752,8 +753,42 @@ fn window_pic_in(w: &Win, exact: bool, recording: bool) -> Result<Option<Pic>, S
         // over it would be in the frame
         _ if recording => Ok(None),
         _ => {
+            // Windows' own capture of the one window, which needs no screen
+            let composed = |how: String| -> Result<Pic, String> {
+                let img = crate::wgc::grab(w.h(), Duration::from_secs(3))?;
+                if img.blank() {
+                    return Err("it gave one colour".into());
+                }
+                let img = match capture::window_rect(w.h()) {
+                    Some(whole) => capture::cut_to_frame(img, whole, w.rect),
+                    None => img,
+                };
+                Ok(pic(img, how))
+            };
+            let named = format!("\"{}\"", w.title);
+            let state = win::state();
+            if state != crate::lockstate::State::Unlocked {
+                // no screen to stand in (locked, disconnected, a saver, the secure desktop)
+                return match composed(format!("the window as Windows composes it (the session is {}: no screen copy)", state.word())) {
+                    Ok(p) => Ok(Some(p)),
+                    Err(_) if win::runs_elevated(w.pid) == Some(true) => Err(crate::lockstate::elevated(&named)),
+                    Err(why) => Err(crate::lockstate::window_picture_failed(state, &why)),
+                };
+            }
             let (r, origin) = screen_part(w.rect, win::virtual_screen());
-            let (img, n) = screen_image(r)?;
+            let (img, n) = match screen_image(r) {
+                Ok(got) => got,
+                // the screen refused (a Remote Desktop window minimized, a lock just now): the
+                // window as Windows composes it, else why not, by its cause
+                Err(e) => {
+                    return match composed("the window as Windows composes it (the screen could not be copied)".into()) {
+                        Ok(p) => Ok(Some(p)),
+                        // UIPI, not a lock: an administrator's window refuses this program
+                        Err(_) if win::runs_elevated(w.pid) == Some(true) => Err(format!("{} ({e})", crate::lockstate::elevated(&named))),
+                        Err(why) => Err(format!("{e} The window drew nothing of itself, and Windows' window capture gave nothing either ({why})")),
+                    };
+                }
+            };
             let covered = covered_by(w);
             Ok(Some(Pic {
                 img,

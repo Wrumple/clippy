@@ -69,6 +69,8 @@ pub mod doctor;
 pub mod ext;
 pub mod gate;
 pub mod install;
+// the session's state and what still works in it (pure; every platform)
+pub mod lockstate;
 pub mod mcp;
 pub mod reader;
 pub mod tools;

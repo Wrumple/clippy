@@ -377,7 +377,8 @@ pub fn grab_screen(r: Rect) -> Result<Image, String> {
             SRCCOPY | CAPTUREBLT,
         );
         ReleaseDC(None, screen);
-        ok.map_err(|e| format!("screen copy: {} (is the session locked?)", e.message()))?;
+        // the caller says it by its cause (lockstate::screen_copy_failed)
+        ok.map_err(|e| format!("screen copy: {}", e.message()))?;
     }
     Ok(dib.image())
 }
@@ -771,7 +772,11 @@ mod tests {
         if crate::win::session_locked() {
             return; // locked or a saver up: Windows gives no desktop to copy (the tool says so)
         }
-        let img = grab_screen(Rect::xywh(0, 0, 64, 48)).unwrap();
+        let got = grab_screen(Rect::xywh(0, 0, 64, 48));
+        if got.is_err() && crate::win::remote_session() {
+            return; // a Remote Desktop client not drawing the session: refused (lockstate::RDP_MINIMIZED)
+        }
+        let img = got.unwrap();
         assert_eq!((img.w, img.h, img.px.len()), (64, 48, 64 * 48 * 4));
     }
 }
