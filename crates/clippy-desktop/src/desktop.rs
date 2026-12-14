@@ -452,7 +452,65 @@ fn app_switch() -> Option<String> {
 
 /// clippy's own `settings.json` (`<program> headless off`), as text.
 fn own_switch() -> Option<String> {
+    #[cfg(test)]
+    if let Some(t) = TEST_SETTINGS.with(|s| s.borrow().clone()) {
+        return Some(t);
+    }
     settings_dir().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for `settings.json`, on its own thread: the owner's file is never read
+    /// or written by a test.
+    pub static TEST_SETTINGS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The owner's questions that have an off switch (`<program> asks post|upload on|off`). The
+/// spend question has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Before a press that publishes or sends as the owner.
+    Post,
+    /// Before a file of theirs goes up to a site.
+    Upload,
+}
+
+impl Ask {
+    /// Its key in `settings.json`.
+    fn key(self) -> &'static str {
+        match self {
+            Ask::Post => "ask_post",
+            Ask::Upload => "ask_upload",
+        }
+    }
+
+    /// Its word on the command line.
+    pub fn word(self) -> &'static str {
+        match self {
+            Ask::Post => "post",
+            Ask::Upload => "upload",
+        }
+    }
+}
+
+/// Whether the owner is asked `q` (on unless they turned it off): read at every call, so the
+/// switch needs no restart.
+pub fn asks(q: Ask) -> bool {
+    asks_from(own_switch().as_deref(), q)
+}
+
+/// [`asks`] for a settings file's text (pure): off only when it says false.
+pub fn asks_from(own: Option<&str>, q: Ask) -> bool {
+    own.and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v.get(q.key()).and_then(Value::as_bool))
+        != Some(false)
+}
+
+/// Write the owner's switch for `q`. Only their own command line calls this
+/// (`cli::asks_refusal` says when it may not).
+pub fn set_asks(q: Ask, on: bool) -> Result<(), String> {
+    set_own_switch(q.key(), on)
 }
 
 fn switch_of(text: Option<&str>) -> Option<bool> {

@@ -16,6 +16,7 @@ const COMMANDS: &[&str] = &[
     "doctor",
     "headless",
     "devtools",
+    "asks",
     "tools",
     "help",
     "call",
@@ -41,7 +42,8 @@ fn usage() -> String {
          {p} mcp-config               print the MCP server entry for another client\n\
          {p} doctor                   check what the tools need on this PC, one line each\n\
          {p} headless [on|off]        the Headless apps setting (on: tools work on a hidden desktop)\n\
-         {p} devtools [on|off]        whether clippy's browser has a DevTools port (on: live page pictures)\n",
+         {p} devtools [on|off]        whether clippy's browser has a DevTools port (on: live page pictures)\n\
+         {p} asks [post|upload on|off] the owner's questions before a post or an upload (on)\n",
         brand().version,
         brand().bin_dir
     );
@@ -631,6 +633,74 @@ fn devtools_cmd(arg: Option<&str>) -> i32 {
     }
 }
 
+/// Why a change to the owner's questions is not taken: it is the OWNER's setting, typed in their
+/// own terminal. Refused when a coding agent is above this process (its shell tool); over MCP
+/// there is no way to it at all. `by_agent` is asked only for a change.
+pub fn asks_refusal(change: bool, by_agent: impl FnOnce() -> bool) -> Option<String> {
+    (change && by_agent()).then(|| {
+        format!(
+            "the questions are the owner's own setting: they run `{} asks post|upload on|off` themselves, in their own terminal",
+            brand().program
+        )
+    })
+}
+
+/// What `asks` lists: the three questions and whether each is asked.
+#[cfg(windows)]
+fn asks_lines() -> String {
+    use crate::desktop::{Ask, asks};
+    let state = |q: Ask| if asks(q) { "on" } else { "off" };
+    format!(
+        "spend: on (a press that spends the owner's money; no off switch)\npost: {} (a press that posts or sends as the owner)\nupload: {} (a file of the owner's going up to a site)",
+        state(Ask::Post),
+        state(Ask::Upload)
+    )
+}
+
+/// `asks [post|upload on|off]`: the owner's questions before a post and an upload (both on
+/// unless they turn one off); the spend question has no off switch.
+#[cfg(windows)]
+fn asks_cmd(rest: &[String]) -> i32 {
+    use crate::desktop::Ask;
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let (q, on) = match words.as_slice() {
+        [] | ["status"] => {
+            println!("{}", asks_lines());
+            return 0;
+        }
+        ["spend" | "spending" | "buy", ..] => {
+            eprintln!(
+                "the spend question has no off switch: every press that spends the owner's money asks them"
+            );
+            return 2;
+        }
+        [q @ ("post" | "upload"), v @ ("on" | "off")] => (
+            if *q == "post" { Ask::Post } else { Ask::Upload },
+            *v == "on",
+        ),
+        [q @ ("post" | "upload")] => {
+            let q = if *q == "post" { Ask::Post } else { Ask::Upload };
+            let on = crate::desktop::asks(q);
+            println!("{}: {}", q.word(), if on { "on" } else { "off" });
+            return 0;
+        }
+        _ => {
+            eprintln!("asks: asks, asks post on|off, asks upload on|off");
+            return 2;
+        }
+    };
+    if let Some(why) = asks_refusal(true, crate::desktop::started_by_agent) {
+        eprintln!("not changed: {why}");
+        return 1;
+    }
+    if let Err(e) = crate::desktop::set_asks(q, on) {
+        eprintln!("{e}");
+        return 1;
+    }
+    println!("{}", asks_lines());
+    0
+}
+
 /// Run one command line (the arguments after the program's name): its exit code.
 pub fn run(argv: &[String]) -> i32 {
     let first = argv.first().map(String::as_str);
@@ -650,6 +720,8 @@ pub fn run(argv: &[String]) -> i32 {
         Some("headless") => headless_cmd(argv.get(1).map(String::as_str)),
         #[cfg(windows)]
         Some("devtools") => devtools_cmd(argv.get(1).map(String::as_str)),
+        #[cfg(windows)]
+        Some("asks") => asks_cmd(&argv[1..]),
         #[cfg(windows)]
         Some("doctor") => doctor(&argv[1..]),
         Some("tools") => {
@@ -701,6 +773,23 @@ pub fn main(ext: Ext) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The post and upload questions are the owner's to turn off, in their own terminal: a
+    /// change is refused when a coding agent is above the process, and no tool (MCP) changes
+    /// them at all. A look at them is never refused.
+    #[test]
+    fn the_owners_questions_change_only_from_their_own_terminal() {
+        let why = asks_refusal(true, || true).expect("refused under an agent");
+        assert!(why.contains("in their own terminal"), "{why}");
+        assert_eq!(asks_refusal(true, || false), None);
+        assert_eq!(asks_refusal(false, || panic!("asked for a look")), None);
+        assert!(COMMANDS.contains(&"asks"));
+        assert!(tools::find("asks").is_none(), "no MCP way to the switches");
+        assert!(
+            tools::all().all(|t| !(t.schema)().to_string().contains("ask_post")),
+            "no tool names the switch"
+        );
+    }
 
     /// `install --help` and a mistyped flag change nothing (as built both installed: into the
     /// user's own folders, over their skill file and onto their Path).

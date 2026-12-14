@@ -820,6 +820,369 @@ pub fn char_presses(c: char) -> bool {
     c == ' '
 }
 
+/// Names that publish or send as the owner on any site, as the WHOLE name (as words): a post, a
+/// sent mail or message, a stream started. A tab or link that only names them ("Posts", "Post
+/// options", "Send feedback") is not one.
+const PUBLISHES: &[&str] = &[
+    "post",
+    "post all",
+    "post now",
+    "tweet",
+    "tweet all",
+    "publish",
+    "publish now",
+    "send",
+    "send now",
+    "schedule send",
+    "go live",
+    // Spanish, German, French, Italian, Portuguese, Dutch
+    "publicar",
+    "publicar ahora",
+    "postear",
+    "enviar",
+    "enviar ahora",
+    "posten",
+    "veröffentlichen",
+    "senden",
+    "jetzt senden",
+    "absenden",
+    "publier",
+    "envoyer",
+    "pubblica",
+    "invia",
+    "postar",
+    "publicar agora",
+    "enviar agora",
+    "plaatsen",
+    "publiceren",
+    "verzenden",
+    "versturen",
+];
+
+/// Names that publish only as a button or a menu item: "Schedule" is also a sports site's or a
+/// conference's link to its timetable.
+const PUBLISHES_PRESSED: &[&str] = &[
+    "schedule",
+    "programar",
+    "programmer",
+    "agendar",
+    "inplannen",
+];
+
+/// Hosts of the social sites a reply, a repost or a boost is a public post on.
+const SOCIAL: &[&str] = &[
+    "x.com",
+    "twitter.com",
+    "bsky.app",
+    "threads.net",
+    "threads.com",
+    "mastodon.social",
+    "mastodon.online",
+    "mastodon.world",
+    "mstdn.social",
+    "mas.to",
+    "fosstodon.org",
+    "hachyderm.io",
+    "infosec.exchange",
+];
+
+/// Names that publish on some sites only (a reply on a mail site opens a draft; a share on a
+/// video or code site opens a panel): (names, the hosts they publish on).
+const PUBLISHES_ON: &[(&[&str], &[&str])] = &[
+    (
+        &[
+            "reply",
+            "repost",
+            "retweet",
+            "boost",
+            // French for Post ("a poster" elsewhere: a print shop's size)
+            "poster",
+            "responder",
+            "antworten",
+            "répondre",
+            "rispondi",
+            "beantwoorden",
+            "reageren",
+            "repostear",
+            "reposten",
+            "reposter",
+            "repostar",
+            "retwittear",
+            "retweeten",
+            "retweeter",
+            "ritwitta",
+            "retweetar",
+        ],
+        SOCIAL,
+    ),
+    (
+        &[
+            "share",
+            "share now",
+            "compartir",
+            "teilen",
+            "partager",
+            "condividi",
+            "compartilhar",
+            "partilhar",
+            "delen",
+        ],
+        &[
+            "instagram.com",
+            "threads.net",
+            "threads.com",
+            "facebook.com",
+        ],
+    ),
+    (
+        &[
+            "comment",
+            "comentar",
+            "kommentieren",
+            "commenter",
+            "commenta",
+            "reageren",
+        ],
+        &["youtube.com"],
+    ),
+];
+
+/// [`words`] less a keyboard shortcut at its end: a mail site names its button "Send
+/// (Ctrl-Enter)" (pure).
+fn without_shortcut(n: &str) -> String {
+    let w: Vec<&str> = n.split(' ').collect();
+    let keys = |t: &str| {
+        matches!(
+            t,
+            "ctrl" | "control" | "cmd" | "command" | "shift" | "alt" | "enter" | "return" | "⌘"
+        )
+    };
+    let mut end = w.len();
+    while end > 1 && keys(w[end - 1]) {
+        end -= 1;
+    }
+    if end < w.len() && w[end..].iter().any(|t| matches!(*t, "enter" | "return")) {
+        w[..end].join(" ")
+    } else {
+        n.to_string()
+    }
+}
+
+/// Whether `host` is `site` or a part of it (`www.youtube.com`, `m.facebook.com`) (pure).
+fn on_site(host: &str, site: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == site || h.ends_with(&format!(".{site}"))
+}
+
+/// Whether a press of the control named `name` (of UI Automation type `kind`: "Button",
+/// "Hyperlink", "MenuItem") publishes or sends as the owner, on a page at `host` in a browser's
+/// window (`browser`): an exact name of [`PUBLISHES`] (as words, a shortcut at its end
+/// dropped), one of [`PUBLISHES_PRESSED`] on a button or menu item, or one of [`PUBLISHES_ON`]
+/// on its sites. Nothing outside a browser publishes (a "Publish" in an editor of this PC
+/// saves) (pure).
+pub fn publishes(name: &str, kind: &str, host: Option<&str>, browser: bool) -> bool {
+    if !browser || !matches!(kind, "Button" | "Hyperlink" | "MenuItem") {
+        return false;
+    }
+    let n = without_shortcut(&words(name));
+    if n.is_empty() || n.len() > 40 {
+        return false;
+    }
+    if PUBLISHES.contains(&n.as_str()) {
+        return true;
+    }
+    if kind != "Hyperlink" && PUBLISHES_PRESSED.contains(&n.as_str()) {
+        return true;
+    }
+    let Some(host) = host else {
+        return false;
+    };
+    PUBLISHES_ON
+        .iter()
+        .any(|(names, sites)| names.contains(&n.as_str()) && sites.iter().any(|s| on_site(host, s)))
+}
+
+/// Whether `name` is one that publishes on some kind of control on some site: the cheap look
+/// before the page's address is read for [`publishes`] (pure).
+pub fn publish_word(name: &str) -> bool {
+    let n = without_shortcut(&words(name));
+    !n.is_empty()
+        && (PUBLISHES.contains(&n.as_str())
+            || PUBLISHES_PRESSED.contains(&n.as_str())
+            || PUBLISHES_ON
+                .iter()
+                .any(|(names, _)| names.contains(&n.as_str())))
+}
+
+/// The control an access key `letter` may press that publishes ([`publishes`]; `controls` as in
+/// [`access_key_spends`]: their kind unknown, each taken as a button).
+pub fn access_key_publishes(
+    letter: char,
+    controls: &[(String, Option<String>)],
+    host: Option<&str>,
+    browser: bool,
+) -> Option<String> {
+    controls
+        .iter()
+        .find(|(name, key)| {
+            publishes(name, "Button", host, browser)
+                && key.as_deref().is_none_or(|k| {
+                    k.rsplit('+')
+                        .next()
+                        .map(str::trim)
+                        .and_then(|l| {
+                            let mut c = l.chars();
+                            c.next().filter(|_| c.next().is_none())
+                        })
+                        .map(|c| c.to_ascii_lowercase())
+                        == Some(letter)
+                })
+        })
+        .map(|(name, _)| name.clone())
+}
+
+/// What the owner is asked before a press that publishes: the site (the browser's address: the
+/// page can't choose it), the button and the page's title, then what is about to go out as the
+/// page holds it (`outgoing`: the text of the box nearest the button, read from the page; never
+/// words an agent passed), cleaned and cut (pure).
+pub fn post_question(button: &str, title: &str, host: Option<&str>, outgoing: &str) -> String {
+    let head = match host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => format!("Post this as you on {}?", crate::util::clip(h, 80)),
+        None => "Post this as you?".to_string(),
+    };
+    let button = crate::util::clip(&crate::reader::tidy(&as_shown(button)), 60);
+    let page = crate::util::clip(&as_shown(&page_title(title)), 100);
+    let mut q = if page.is_empty() {
+        format!("{head}\n\n\"{button}\"")
+    } else {
+        format!("{head}\n\n\"{button}\" - {page}")
+    };
+    let out = crate::util::clip(&crate::reader::tidy(&as_shown(outgoing)), 200);
+    if !out.is_empty() {
+        q.push_str(&format!("\n\n\"{out}\""));
+    }
+    q
+}
+
+/// A file the owner is asked to let go up to a site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upload {
+    /// Its name, as the folder shows it.
+    pub name: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The folder it is in.
+    pub folder: String,
+}
+
+/// A file's size as people read it: "812 bytes", "48 KB", "2.4 MB", "1.3 GB" (pure).
+pub fn size_text(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let f = n as f64;
+    if n < 1024 {
+        format!("{n} bytes")
+    } else if f < K * K {
+        format!("{:.0} KB", f / K)
+    } else if f < K * K * K {
+        format!("{:.1} MB", f / (K * K))
+    } else {
+        format!("{:.1} GB", f / (K * K * K))
+    }
+}
+
+/// A folder's path cut to its last `max` characters ("…\Pictures\Trip") (pure).
+fn folder_cut(folder: &str, max: usize) -> String {
+    let n = folder.chars().count();
+    if n <= max {
+        return folder.to_string();
+    }
+    let tail: String = folder.chars().skip(n - (max - 1)).collect();
+    format!("\u{2026}{tail}")
+}
+
+/// What the owner is asked before files of theirs go up to a site: the site, then each file's
+/// name, size and folder (the name as it shows: a direction mark can't turn `gpj.exe` round)
+/// (pure).
+pub fn upload_question(files: &[Upload], host: Option<&str>) -> String {
+    let to = match host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => format!(" to {}", crate::util::clip(h, 80)),
+        None => String::new(),
+    };
+    let line = |f: &Upload| {
+        format!(
+            "{} ({}) from {}",
+            crate::util::clip(&as_shown(&f.name), 60),
+            size_text(f.size),
+            folder_cut(&as_shown(&f.folder), 60)
+        )
+    };
+    match files {
+        [one] => format!("Upload this file{to}?\n\n{}", line(one)),
+        many => {
+            let mut q = format!("Upload these {} files{to}?\n", many.len());
+            for f in many.iter().take(6) {
+                q.push('\n');
+                q.push_str(&line(f));
+            }
+            if many.len() > 6 {
+                q.push_str(&format!("\nand {} more", many.len() - 6));
+            }
+            q
+        }
+    }
+}
+
+/// What a browser's file picker answers to every tool but `web action=upload`: the file goes
+/// up only through the question.
+pub const PICKER: &str = "a browser's file picker takes a file with web action=upload ref=<the page's control> file=<path> (the owner is asked); cancel this one first";
+
+/// Whether a window is a browser's "open file" picker: a dialog (`#32770`) of a browser's
+/// process (`exe`, its file name) holding the File name box an Open dialog has (control 1148),
+/// and not a Save dialog's (1001): a download's Save As works as before (pure).
+pub fn browser_file_picker(class: &str, exe: &str, open_box: bool, save_box: bool) -> bool {
+    class == "#32770" && crate::private::family_of_name(exe).is_some() && open_box && !save_box
+}
+
+/// The words of a file picker's Cancel and Close, in the languages the post words cover.
+const PICKER_LEAVES: &[&str] = &[
+    "cancel",
+    "close",
+    "abbrechen",
+    "schliessen",
+    "annuler",
+    "fermer",
+    "cancelar",
+    "cerrar",
+    "fechar",
+    "annulla",
+    "chiudi",
+    "annuleren",
+    "sluiten",
+];
+
+/// Whether `act action` on an element named `name` of kind `kind` (UI Automation's control
+/// type name) in a browser's file picker is let through: reading it, and pressing its Cancel
+/// or Close. A name typed, a key, a file double-clicked, Open pressed: no (pure).
+pub fn picker_allows(action: &str, name: &str, kind: &str) -> bool {
+    let a = action.to_ascii_lowercase();
+    if matches!(
+        a.as_str(),
+        "read" | "get_text" | "text" | "scroll_into_view" | "show"
+    ) {
+        return true;
+    }
+    matches!(a.as_str(), "click" | "invoke" | "press")
+        && matches!(kind, "Button" | "TitleBar")
+        && PICKER_LEAVES.contains(&words(name).as_str())
+}
+
+/// Whether a key sent to a browser's file picker is let through: Esc (its Cancel) and Alt+F4
+/// (its Close) only (pure).
+pub fn picker_key_allows(key: &str) -> bool {
+    let k = words(&key.replace('+', " "));
+    matches!(k.as_str(), "esc" | "escape" | "alt f4")
+}
+
 /// What the owner is asked: the button, the page it is on (its title: the page chose it), and
 /// the site's host from the address bar (the browser shows it: the page can't choose it).
 pub fn question(button: &str, page: &str, host: Option<&str>) -> String {
@@ -833,8 +1196,19 @@ pub fn question(button: &str, page: &str, host: Option<&str>) -> String {
 
 /// [`question`] without the host.
 fn question_of(button: &str, page: &str) -> String {
-    // a browser window's title, less the browser's own words at its end
-    let page = crate::reader::tidy(page);
+    let page = crate::util::clip(&page_title(page), 120);
+    let button = crate::util::clip(button, 80);
+    if page.is_empty() {
+        format!("Press \u{201C}{button}\u{201D}?")
+    } else {
+        format!("Press \u{201C}{button}\u{201D}?\n\n{page}")
+    }
+}
+
+/// A browser window's title as a question shows it: one line, less the browser's own words at
+/// its end (its name, the profile's).
+pub fn page_title(title: &str) -> String {
+    let page = crate::reader::tidy(title);
     let mut page = page.as_str();
     for tail in [
         " - Microsoft Edge",
@@ -855,29 +1229,59 @@ fn question_of(button: &str, page: &str) -> String {
     {
         page = head;
     }
-    let page = crate::util::clip(page, 120);
-    let button = crate::util::clip(button, 80);
-    if page.is_empty() {
-        format!("Press \u{201C}{button}\u{201D}?")
-    } else {
-        format!("Press \u{201C}{button}\u{201D}?\n\n{page}")
-    }
+    page.to_string()
 }
 
 /// The window class of the box the owner is asked in: `win::own_prompt` knows it by this.
 pub const ASK_CLASS: &str = "ClippyAsk";
 
+/// How long the owner has to answer the box.
+pub const WAIT_MS: u32 = 90_000;
+
+/// What came of a question to the owner: their answer, or why they were not asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// A real click on Yes.
+    Yes,
+    /// No, the box closed, or no answer.
+    No,
+    /// No answer in [`WAIT_MS`].
+    Late,
+    /// The PC is locked: not asked.
+    Locked,
+    /// A fullscreen game is in front: not asked.
+    Game,
+    /// The owner's desktop can't be reached from this process: not asked.
+    Unreachable,
+    /// Another question of this process's is on the screen: not asked.
+    Busy,
+    /// A test's or a test build's stand-in for the box (its text says what would be asked).
+    Test(String),
+}
+
+/// Why the owner is not asked now (pure): a locked PC, a fullscreen game in front.
+fn not_now(locked: bool, game: bool) -> Option<Answer> {
+    if locked {
+        Some(Answer::Locked)
+    } else if game {
+        Some(Answer::Game)
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
-pub use ask::owner_yes;
+pub use ask::{ask, ask_in, owner_posts, owner_uploads, owner_yes};
 
 #[cfg(windows)]
 mod ask {
-    use super::question;
+    use super::{Answer, WAIT_MS, question};
     use std::cell::Cell;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, GetMonitorInfoW, HBRUSH,
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        COLOR_BTNFACE, CreateFontIndirectW, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject,
+        DrawTextW, GetDC, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, ReleaseDC, SelectObject,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -888,8 +1292,6 @@ mod ask {
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{PCWSTR, w};
 
-    /// How long the owner has to answer.
-    const WAIT_MS: u32 = 90_000;
     /// A click this soon after the box shows was aimed at what was there before it.
     const ARM_MS: u64 = 700;
 
@@ -1010,16 +1412,55 @@ mod ask {
                 ..Default::default()
             };
             RegisterClassW(&wc);
-            let px = |v: i32| v * GetDpiForSystem() as i32 / 96;
+            let dpi = GetDpiForSystem() as i32;
+            let px = |v: i32| v * dpi / 96;
             let (style, ex) = (
                 WS_POPUP | WS_CAPTION,
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             );
+            let mut ncm = NONCLIENTMETRICSW {
+                cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+                ..Default::default()
+            };
+            let font = SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                ncm.cbSize,
+                Some((&mut ncm as *mut NONCLIENTMETRICSW).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .ok()
+            .map(|_| CreateFontIndirectW(&ncm.lfMessageFont));
+            let words = crate::util::wide(text);
+            // the question's height in the box's font at its width (in 96-dpi units): the box
+            // grows to hold it, never below its first size, never past a screenful
+            let text_h = {
+                let dc = GetDC(None);
+                let old = font.map(|f| SelectObject(dc, f.into()));
+                let mut r = RECT {
+                    left: 0,
+                    top: 0,
+                    right: px(400),
+                    bottom: 0,
+                };
+                let mut chars = words[..words.len().saturating_sub(1)].to_vec();
+                DrawTextW(
+                    dc,
+                    &mut chars,
+                    &mut r,
+                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                if let Some(o) = old {
+                    SelectObject(dc, o);
+                }
+                ReleaseDC(None, dc);
+                (r.bottom * 96 / dpi.max(1) + 4).clamp(116, 480)
+            };
+            let buttons_y = 18 + text_h + 16;
             let mut frame = RECT {
                 left: 0,
                 top: 0,
                 right: px(440),
-                bottom: px(196),
+                bottom: px(buttons_y + 30 + 16),
             };
             let _ = AdjustWindowRectEx(&mut frame, style, false, ex);
             let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
@@ -1050,20 +1491,11 @@ mod ask {
                 Some(inst.into()),
                 None,
             ) else {
+                if let Some(f) = font {
+                    let _ = DeleteObject(f.into());
+                }
                 return IDNO;
             };
-            let mut ncm = NONCLIENTMETRICSW {
-                cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-                ..Default::default()
-            };
-            let font = SystemParametersInfoW(
-                SPI_GETNONCLIENTMETRICS,
-                ncm.cbSize,
-                Some((&mut ncm as *mut NONCLIENTMETRICSW).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .ok()
-            .map(|_| CreateFontIndirectW(&ncm.lfMessageFont));
             let child =
                 |cls: PCWSTR, text: PCWSTR, style: u32, r: (i32, i32, i32, i32), id: i32| {
                     let c = CreateWindowExW(
@@ -1086,18 +1518,20 @@ mod ask {
                     }
                     c
                 };
-            let words = crate::util::wide(text);
             child(
                 w!("Static"),
                 PCWSTR(words.as_ptr()),
                 0x80,
-                (20, 18, 400, 116),
+                (20, 18, 400, text_h),
                 0,
             ); // SS_NOPREFIX
-            let yes = child(w!("Button"), w!("Yes"), 0, (218, 150, 96, 30), IDYES);
-            child(w!("Button"), w!("No"), 0, (324, 150, 96, 30), IDNO);
+            let yes = child(w!("Button"), w!("Yes"), 0, (218, buttons_y, 96, 30), IDYES);
+            child(w!("Button"), w!("No"), 0, (324, buttons_y, 96, 30), IDNO);
             let Some(yes) = yes else {
                 let _ = DestroyWindow(main);
+                if let Some(f) = font {
+                    let _ = DeleteObject(f.into());
+                }
                 return IDNO;
             };
             YES_PROC.with(|p| p.set(GetWindowLongPtrW(yes, GWLP_WNDPROC)));
@@ -1117,27 +1551,42 @@ mod ask {
         ANSWER.with(Cell::get)
     }
 
-    /// Ask the owner, on their own screen, whether `button` on the page titled `page` (at
-    /// `host`) may be pressed. Ok only for their Yes. The box is on top and takes no focus (a
-    /// key the owner was typing can't answer it), No is its default, and it goes by itself
-    /// after [`WAIT_MS`]. Never shown while the PC is locked or a fullscreen game is in front:
-    /// that is a no, said as such.
-    pub fn owner_yes(button: &str, page: &str, host: Option<&str>) -> Result<(), String> {
-        const LEFT: &str = "Nothing was pressed: leave it for the owner (what is in the cart stays there) and tell them";
-        let text = question(button, page, host);
-        if let Some(no) = super::test_answer(&text) {
-            return Err(no);
+    /// The one question on the owner's screen at a time, of this process's: a second waits for
+    /// nothing (it is not asked) rather than stack a box on the first.
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Ask the owner `text` in the box, on their own screen: the one way every question of
+    /// clippy's is asked. The box is on top and takes no focus (a key the owner was typing
+    /// can't answer it), answers Yes only to a real click at least [`ARM_MS`] after it shows,
+    /// No is its default, and it goes by itself after [`WAIT_MS`]. Never shown while the PC is
+    /// locked or a fullscreen game is in front, nor while another question of this process's
+    /// is up: each is said as such.
+    pub fn ask(text: &str) -> Answer {
+        // (this crate's tests never read the PC's state: they pass their own to `ask_in`)
+        #[cfg(test)]
+        let (locked, game) = (false, false);
+        #[cfg(not(test))]
+        let (locked, game) = (
+            crate::win::session_locked(),
+            crate::win::attention() == "fullscreen game",
+        );
+        ask_in(text, locked, game)
+    }
+
+    /// [`ask`] with the PC's state given: `locked`, `game` (a fullscreen game in front).
+    pub fn ask_in(text: &str, locked: bool, game: bool) -> Answer {
+        if let Some(a) = super::not_now(locked, game) {
+            return a;
         }
-        if crate::win::session_locked() {
-            return Err(format!(
-                "{button:?} spends the owner's money and takes their yes at the PC, which is locked. {LEFT}"
-            ));
+        if let Some(a) = super::test_answer(text) {
+            return a;
         }
-        if crate::win::attention() == "fullscreen game" {
-            return Err(format!(
-                "{button:?} spends the owner's money and takes their yes, and they are in a game: not asked. {LEFT}"
-            ));
-        }
+        let _one = match SLOT.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Answer::Busy,
+        };
+        let text = text.to_string();
         // a thread of its own: this one may be on a hidden desktop, and a box made there is
         // seen by nobody. A new thread is on the desktop the process was started on
         let answer = std::thread::spawn(move || {
@@ -1150,16 +1599,96 @@ mod ask {
         .ok()
         .flatten();
         match answer {
-            Some(IDYES) => Ok(()),
-            Some(IDTIMEOUT) => Err(format!(
-                "{button:?} spends the owner's money: they were asked at the PC and did not answer in {} s. {LEFT}",
+            Some(IDYES) => Answer::Yes,
+            Some(IDTIMEOUT) => Answer::Late,
+            Some(_) => Answer::No,
+            None => Answer::Unreachable,
+        }
+    }
+
+    /// Ask the owner, on their own screen, whether `button` on the page titled `page` (at
+    /// `host`) may be pressed ([`ask`]). Ok only for their Yes.
+    pub fn owner_yes(button: &str, page: &str, host: Option<&str>) -> Result<(), String> {
+        answered(
+            ask(&question(button, page, host)),
+            &format!("{button:?}"),
+            "spends the owner's money",
+            "Nothing was pressed: leave it for the owner (what is in the cart stays there) and tell them",
+            format!(
+                "The owner said no to {button:?}. Nothing was pressed: do not try another way to buy it"
+            ),
+        )
+    }
+
+    /// Ask the owner whether `button` on the page titled `title` (at `host`) may publish or
+    /// send as them, `outgoing` being what the page holds to go out ([`super::post_question`]).
+    /// Ok for their Yes, and at once while their post question is off (`<program> asks post
+    /// off`, read at every call).
+    pub fn owner_posts(
+        button: &str,
+        title: &str,
+        host: Option<&str>,
+        outgoing: &str,
+    ) -> Result<(), String> {
+        if !crate::desktop::asks(crate::desktop::Ask::Post) {
+            return Ok(());
+        }
+        const LEFT: &str = "Nothing was posted: leave the draft for the owner and tell them";
+        answered(
+            ask(&super::post_question(button, title, host, outgoing)),
+            &format!("{button:?}"),
+            "posts as the owner",
+            LEFT,
+            format!(
+                "The owner said no to {button:?}. {LEFT}. Do not post it another way or try again"
+            ),
+        )
+    }
+
+    /// Ask the owner whether `files` of theirs may go up to `host` ([`super::upload_question`]).
+    /// Ok for their Yes, and at once while their upload question is off (`<program> asks upload
+    /// off`, read at every call).
+    pub fn owner_uploads(files: &[super::Upload], host: Option<&str>) -> Result<(), String> {
+        if !crate::desktop::asks(crate::desktop::Ask::Upload) {
+            return Ok(());
+        }
+        const LEFT: &str = "Nothing was uploaded: tell the owner which file the page is asking for";
+        let what = match files {
+            [one] => format!("Uploading {:?}", one.name),
+            many => format!("Uploading {} files", many.len()),
+        };
+        answered(
+            ask(&super::upload_question(files, host)),
+            &what,
+            "sends the owner's files off this PC",
+            LEFT,
+            format!("The owner said no. {LEFT}. Do not send it another way"),
+        )
+    }
+
+    /// An answer as a tool says it: Ok for a Yes; else why nothing was done, `what` (the button,
+    /// quoted) `does` (what a yes would allow), then `left` (what the agent does now). `no` is
+    /// said for the owner's No.
+    fn answered(a: Answer, what: &str, does: &str, left: &str, no: String) -> Result<(), String> {
+        match a {
+            Answer::Yes => Ok(()),
+            Answer::Test(no) => Err(no),
+            Answer::Locked => Err(format!(
+                "{what} {does} and takes their yes at the PC, which is locked. {left}"
+            )),
+            Answer::Game => Err(format!(
+                "{what} {does} and takes their yes, and they are in a game: not asked. {left}"
+            )),
+            Answer::Busy => Err(format!(
+                "{what} {does} and takes their yes, and another question is on their screen: not asked. {left}"
+            )),
+            Answer::Late => Err(format!(
+                "{what} {does}: they were asked at the PC and did not answer in {} s. {left}",
                 WAIT_MS / 1000
             )),
-            Some(_) => Err(format!(
-                "The owner said no to {button:?}. Nothing was pressed: do not try another way to buy it"
-            )),
-            None => Err(format!(
-                "{button:?} spends the owner's money and takes their yes on their own screen, which this process can't reach. {LEFT}"
+            Answer::No => Err(no),
+            Answer::Unreachable => Err(format!(
+                "{what} {does} and takes their yes on their own screen, which this process can't reach. {left}"
             )),
         }
     }
@@ -1167,26 +1696,46 @@ mod ask {
 
 #[cfg(test)]
 thread_local! {
-    /// The questions the tests of this crate's pressing code asked: never shown, always a no.
+    /// The questions the tests of this crate asked: never shown, a no unless [`TEST_YES`].
     pub static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A test that needs the owner's yes sets this: the next questions on its thread answer
+    /// Yes (still never shown). Exists in this crate's tests only.
+    pub static TEST_YES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A no in place of the box, without showing anything: in this crate's tests always, and in a
-/// debug build when `<PREFIX>_ASK_TEST` is set (a live check of what WOULD be asked). Only ever
-/// a no: no setting answers yes.
-fn test_answer(text: &str) -> Option<String> {
+/// A live test's yes for a question asked on another thread (a tool's worker): any question
+/// whose text holds one of these words (a file name only that test made). Tests only.
+#[cfg(test)]
+pub static TEST_YES_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// An answer in place of the box, without showing anything: in this crate's tests always (a no,
+/// unless the test set [`TEST_YES`]), and in a debug build when `<PREFIX>_ASK_TEST` is set (a
+/// live check of what WOULD be asked: a no). No setting answers yes.
+fn test_answer(text: &str) -> Option<Answer> {
     #[cfg(test)]
     {
         ASKED.with(|a| a.borrow_mut().push(text.to_string()));
-        Some(format!("asked (test): {text}"))
+        if TEST_YES.with(std::cell::Cell::get) {
+            return Some(Answer::Yes);
+        }
+        // a live test's question, asked on a tool's worker thread: by a word only it holds
+        if TEST_YES_FOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|w| text.contains(w.as_str()))
+        {
+            return Some(Answer::Yes);
+        }
+        Some(Answer::Test(format!("asked (test): {text}")))
     }
     #[cfg(not(test))]
     {
         if cfg!(debug_assertions) && crate::ext::env_var("ASK_TEST").is_some() {
-            return Some(format!(
+            return Some(Answer::Test(format!(
                 "would ask the owner (test build, nothing shown, taken as no): {}",
                 text.replace('\n', " | ")
-            ));
+            )));
         }
         None
     }
@@ -1642,6 +2191,253 @@ mod tests {
             ),
             "Press \u{201C}Buy now\u{201D}?\n\nCart\nin Firefox"
         );
+    }
+
+    /// A press that publishes or sends as the owner is known by its exact name, on a button, a
+    /// link or a menu item of a browser's page; the names that only look like it, the sites where
+    /// the same word opens a panel or a draft, and anything outside a browser are not asked
+    /// about (a wall that cries wolf gets turned off).
+    #[test]
+    fn the_presses_that_post_are_known_and_the_ones_that_only_look_like_it_are_not() {
+        let asks = [
+            ("Post", "Button", "x.com"),
+            ("Post", "Button", "www.linkedin.com"),
+            ("Post", "Hyperlink", "www.reddit.com"),
+            ("Post all", "Button", "x.com"),
+            ("Post now", "Button", "www.tiktok.com"),
+            ("Tweet", "Button", "twitter.com"),
+            ("Publish", "Button", "studio.youtube.com"),
+            ("Publish now", "Button", "medium.com"),
+            ("Send", "Button", "outlook.live.com"),
+            // Gmail's: a shortcut after it, in direction marks
+            (
+                "Send \u{202A}(Ctrl-Enter)\u{202C}",
+                "Button",
+                "mail.google.com",
+            ),
+            ("Send now", "Button", "www.linkedin.com"),
+            ("Schedule send", "MenuItem", "mail.google.com"),
+            ("Schedule", "Button", "x.com"),
+            ("Go live", "Button", "studio.youtube.com"),
+            ("Reply", "Button", "x.com"),
+            ("Repost", "MenuItem", "x.com"),
+            ("Retweet", "MenuItem", "twitter.com"),
+            ("Reply", "Button", "bsky.app"),
+            ("Repost", "MenuItem", "bsky.app"),
+            ("Reply", "Button", "www.threads.net"),
+            ("Boost", "Button", "mastodon.social"),
+            ("Share", "Button", "www.instagram.com"),
+            ("Share", "Button", "www.threads.com"),
+            ("Share now", "MenuItem", "www.facebook.com"),
+            ("Comment", "Button", "www.youtube.com"),
+            // in disguise: a Cyrillic о, a zero-width space
+            ("P\u{43E}st", "Button", "x.com"),
+            ("Post\u{200B}", "Button", "x.com"),
+            // the languages the spend list carries
+            ("Publicar", "Button", "x.com"),
+            ("Veröffentlichen", "Button", "www.instagram.com"),
+            ("Posten", "Button", "x.com"),
+            ("Envoyer", "Button", "mail.google.com"),
+            ("Poster", "Button", "x.com"),
+            ("Invia", "Button", "mail.google.com"),
+            ("Postar", "Button", "x.com"),
+            ("Plaatsen", "Button", "x.com"),
+            ("Responder", "Button", "x.com"),
+            ("Teilen", "Button", "www.instagram.com"),
+            ("Kommentieren", "Button", "www.youtube.com"),
+        ];
+        for (name, kind, host) in asks {
+            assert!(
+                publishes(name, kind, Some(host), true),
+                "{name} ({kind}) on {host}"
+            );
+            assert!(publish_word(name), "{name}");
+        }
+        let quiet = [
+            ("Posts", "TabItem", Some("x.com")),
+            ("Posts", "Hyperlink", Some("x.com")),
+            ("Post options", "Button", Some("www.facebook.com")),
+            ("Send feedback", "Button", Some("mail.google.com")),
+            ("Share", "Button", Some("www.youtube.com")),
+            ("Share", "Button", Some("github.com")),
+            ("Reply", "Button", Some("mail.google.com")),
+            ("Reply", "Button", Some("outlook.live.com")),
+            ("Reply", "Button", None),
+            ("Comment", "Button", Some("github.com")),
+            ("Schedule", "Hyperlink", Some("www.espn.com")),
+            ("Poster", "Button", Some("shop.example.com")),
+            ("Post", "Text", Some("x.com")),
+            ("Post", "TabItem", Some("x.com")),
+            ("Post", "Edit", Some("x.com")),
+            ("Post", "ListItem", Some("x.com")),
+            ("Send money", "Button", Some("www.paypal.com")),
+            ("Publishing", "Button", Some("studio.youtube.com")),
+            ("Repost", "MenuItem", Some("notx.com")),
+            ("Share", "Button", Some("instagram.com.evil.example")),
+        ];
+        for (name, kind, host) in quiet {
+            assert!(
+                !publishes(name, kind, host, true),
+                "{name} ({kind}) on {host:?}"
+            );
+        }
+        // outside a browser nothing publishes: a "Publish" in an app of this PC
+        assert!(!publishes("Publish", "Button", None, false));
+        assert!(!publishes("Send", "Button", Some("x.com"), false));
+        // an access key that presses a control that posts
+        let controls = vec![
+            ("Search".to_string(), Some("Alt+s".to_string())),
+            ("Post".to_string(), Some("Alt+p".to_string())),
+        ];
+        assert_eq!(
+            access_key_publishes('p', &controls, Some("x.com"), true).as_deref(),
+            Some("Post")
+        );
+        assert_eq!(
+            access_key_publishes('s', &controls, Some("x.com"), true),
+            None
+        );
+    }
+
+    /// A browser's Open dialog is the picker (any browser, either family); a Save dialog, another
+    /// app's Open dialog or a browser's other dialog is not. On it: reading, Cancel and Close,
+    /// Esc and Alt+F4 only.
+    #[test]
+    fn a_browsers_file_picker_takes_no_name_and_no_open_but_cancels() {
+        for exe in ["msedge.exe", "chrome.exe", "firefox.exe", "MSEDGE.EXE"] {
+            assert!(browser_file_picker("#32770", exe, true, false), "{exe}");
+        }
+        for (class, exe, open, save) in [
+            ("#32770", "msedge.exe", true, true),   // Save As
+            ("#32770", "msedge.exe", false, true),  // Save As
+            ("#32770", "msedge.exe", false, false), // a message
+            ("#32770", "notepad.exe", true, false), // another app's Open
+            ("#32770", "", true, false),            // a process not read
+            ("Chrome_WidgetWin_1", "msedge.exe", true, false),
+        ] {
+            assert!(
+                !browser_file_picker(class, exe, open, save),
+                "{class} {exe} {open} {save}"
+            );
+        }
+        for (action, name, kind) in [
+            ("read", "File name:", "Edit"),
+            ("get_text", "", "List"),
+            ("click", "Cancel", "Button"),
+            ("invoke", "Abbrechen", "Button"),
+            ("click", "Close", "Button"),
+            ("click", "Schließen", "Button"),
+            ("click", "Annuler", "Button"),
+        ] {
+            assert!(picker_allows(action, name, kind), "{action} {name} {kind}");
+        }
+        for (action, name, kind) in [
+            ("set_value", "File name:", "Edit"),
+            ("type", "File name:", "Edit"),
+            ("keys", "File name:", "Edit"),
+            ("click", "Open", "Button"),
+            ("invoke", "Open", "SplitButton"),
+            ("double_click", "photo.jpg", "ListItem"),
+            ("select", "photo.jpg", "ListItem"),
+            ("click", "photo.jpg", "ListItem"),
+            ("toggle", "Cancel", "CheckBox"),
+            ("click", "Cancel", "Text"),
+            ("click", "Cancel upload", "Button"),
+            ("expand", "File name:", "ComboBox"),
+        ] {
+            assert!(!picker_allows(action, name, kind), "{action} {name} {kind}");
+        }
+        for k in ["esc", "Escape", "alt+f4", "Alt+F4"] {
+            assert!(picker_key_allows(k), "{k}");
+        }
+        for k in ["enter", "alt+o", "ctrl+v", "a", "tab", "space", "alt"] {
+            assert!(!picker_key_allows(k), "{k}");
+        }
+        assert!(PICKER.starts_with("a browser's file picker takes a file with web action=upload"));
+    }
+
+    /// The post and upload questions name the site the browser shows, the button and the page,
+    /// what goes out as the page holds it, and each file's name, size and folder: cleaned and
+    /// cut, in fixed words.
+    #[test]
+    fn the_post_and_upload_questions_say_what_leaves_and_where() {
+        assert_eq!(
+            post_question(
+                "P\u{43E}st",
+                "Home / X - Microsoft Edge",
+                Some("x.com"),
+                "Hello\u{202E} world \n\n second line"
+            ),
+            "Post this as you on x.com?\n\n\"Post\" - Home / X\n\n\"Hello world second line\""
+        );
+        assert_eq!(
+            post_question("Send", "", None, ""),
+            "Post this as you?\n\n\"Send\""
+        );
+        let long = "word ".repeat(100);
+        let q = post_question("Post", "Home / X", Some("x.com"), &long);
+        let shown = q.rsplit("\n\n").next().unwrap();
+        assert!(shown.chars().count() <= 203, "{shown}");
+        let photo = Upload {
+            name: "trip.jpg".into(),
+            size: 2_516_582,
+            folder: r"C:\Users\pat\Pictures".into(),
+        };
+        assert_eq!(
+            upload_question(std::slice::from_ref(&photo), Some("www.instagram.com")),
+            "Upload this file to www.instagram.com?\n\ntrip.jpg (2.4 MB) from C:\\Users\\pat\\Pictures"
+        );
+        // a direction mark can't turn a name round; a deep folder is cut at its start
+        let sly = Upload {
+            name: "invoice\u{202E}gpj.exe".into(),
+            size: 812,
+            folder: format!(r"C:\{}Downloads", "deep\\".repeat(20)),
+        };
+        let q = upload_question(&[photo.clone(), sly], None);
+        assert!(
+            q.starts_with("Upload these 2 files?\n\ntrip.jpg (2.4 MB)"),
+            "{q}"
+        );
+        assert!(
+            q.contains("invoicegpj.exe (812 bytes) from \u{2026}"),
+            "{q}"
+        );
+        assert!(q.ends_with(r"deep\Downloads"), "{q}");
+        assert_eq!(size_text(48 * 1024), "48 KB");
+        assert_eq!(size_text(3 << 29), "1.5 GB");
+        let many: Vec<Upload> = (0..8).map(|_| photo.clone()).collect();
+        assert!(upload_question(&many, Some("x.com")).ends_with("\nand 2 more"));
+    }
+
+    /// The post and upload questions are the owner's to turn off (`asks post|upload off`), read
+    /// at the next call; the spend question has no switch. Never the owner's own settings file:
+    /// the test's stand-in for it.
+    #[cfg(windows)]
+    #[test]
+    fn the_post_and_upload_switches_are_read_at_every_call_and_spend_has_none() {
+        use crate::desktop::TEST_SETTINGS;
+        let set = |t: &str| TEST_SETTINGS.with(|s| *s.borrow_mut() = Some(t.to_string()));
+        let photo = [Upload {
+            name: "a.jpg".into(),
+            size: 10,
+            folder: r"C:\x".into(),
+        }];
+        ASKED.with(|a| a.borrow_mut().clear());
+        set(r#"{"ask_post": false, "headless_apps": true}"#);
+        assert_eq!(owner_posts("Post", "Home / X", Some("x.com"), "hi"), Ok(()));
+        let e = owner_uploads(&photo, Some("x.com")).unwrap_err();
+        assert!(e.contains("Upload this file to x.com?"), "{e}");
+        set(r#"{"ask_post": true, "ask_upload": false, "ask_spend": false}"#);
+        let e = owner_posts("Post", "Home / X", Some("x.com"), "hi").unwrap_err();
+        assert!(e.contains("Post this as you on x.com?"), "{e}");
+        assert_eq!(owner_uploads(&photo, Some("x.com")), Ok(()));
+        // no setting turns the spend question off
+        let e = owner_yes("Buy now", "Cart", Some("shop.example.com")).unwrap_err();
+        assert!(e.contains("asked (test)"), "{e}");
+        set("{}");
+        assert!(owner_posts("Post", "", None, "").is_err());
+        TEST_SETTINGS.with(|s| *s.borrow_mut() = None);
+        assert_eq!(ASKED.with(|a| a.borrow().len()), 4);
     }
 
     /// The box answers Yes only to the real mouse: a posted click, `BM_CLICK` (what UI

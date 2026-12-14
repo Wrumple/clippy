@@ -351,6 +351,33 @@ fn an_agent_reads_and_drives_a_window_without_touching_the_pointer() {
     })
     .join()
     .unwrap();
+
+    // refused by handle as the owner's own browser: the refusal names the ask only in an MCP
+    // server's call on the owner's desktop (a thread of the process's own desktop), never for
+    // another kind of private window (nothing is shown: the window stays on the test's desktop)
+    let w3 = win.clone();
+    std::thread::spawn(move || {
+        let me = std::process::id();
+        let mut p = crate::private::Private::default();
+        p.pids.insert(me);
+        p.grantable.insert(me, me);
+        let refused = |p: &crate::private::Private, mcp: bool| {
+            crate::grant::offering(mcp, || crate::win::resolve(&json!(w3), p))
+                .err()
+                .unwrap()
+        };
+        let r = refused(&p, true);
+        assert!(
+            r.starts_with("that window is private (")
+                && r.contains(&format!("window action=ask_owner window={w3} asks them")),
+            "{r}"
+        );
+        assert!(!refused(&p, false).contains("ask_owner"));
+        p.grantable.clear();
+        assert!(!refused(&p, true).contains("ask_owner"));
+    })
+    .join()
+    .unwrap();
 }
 
 /// `process` lists the windows of the desktop the call works on; a window elsewhere is counted

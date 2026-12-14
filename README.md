@@ -51,7 +51,7 @@ costs a lot of tokens, breaks when a window is covered, and you cannot use your 
 | **Acts without the pointer** | `act` presses, types, toggles, selects and scrolls through UI Automation. It works on covered and minimized windows and answers in milliseconds. |
 | **The web as text** | `web` drives a browser of clippy's own and reads pages as text with refs to click and fill. You sign in to a site yourself; the agent never sees the password. |
 | **Private stays private** | Password managers, a browser on your own profile and apps you list as private are never read and are blacked out of every picture and recording. Password fields are never read. |
-| **Asks before spending** | A press that looks like a purchase puts a Yes / No box on your screen first. Only your own click answers Yes. |
+| **Asks before spending or posting** | A press that buys, posts, sends or uploads puts a Yes / No box on your screen first, with what is about to go out. Only your own click answers Yes. |
 | **Small** | One 2.8 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install. |
 
 ## What you can ask for
@@ -77,6 +77,15 @@ through it and shows you a picture or a short video, while you keep typing in yo
 
 It reads pages as text and stops for your Yes before anything is bought.
 
+**Post and read mail for you.**
+
+> Post this clip to TikTok and YouTube Shorts with the caption "First flight".
+
+> Read today's mail and tell me what needs an answer. Draft the replies, send nothing.
+
+You sign in to each site once, in clippy's browser. Before anything is posted, sent or uploaded,
+clippy shows you what is going out and waits for your Yes.
+
 **Look at the machine.**
 
 > What is using all my memory? Is anything stuck?
@@ -90,7 +99,7 @@ It reads pages as text and stops for your Yes before anything is bought.
 | How a window is read | Text with refs; pictures when asked | A picture at every step | Page text |
 | Covered or minimized windows | Work | Do not | Not applicable |
 | Private windows kept from the model | Yes | Whatever is on screen is sent | Not applicable |
-| Asks you before a purchase | Yes | Varies | Varies |
+| Asks you before a purchase or a post | Yes | Varies | Varies |
 | Runs on | Windows | Varies | Anywhere |
 
 ## Install
@@ -191,13 +200,49 @@ Every tool is also a command: `clippy <tool> key=value ...`. `clippy help <tool>
 | `ocr` | Read text from pixels with Windows' own OCR, each line with its box |
 | `record` | Record a window or the screen to an MP4, with the app's own sound if asked |
 | `wait_for` | Wait for a window, a control or some text to appear or go |
-| `web` | clippy's own browser: open a page, read it as text, click, fill |
-| `window` | Focus, minimize, maximize, restore, close or move a window |
+| `web` | clippy's own browser: open a page, read it as text, click, fill, upload a file |
+| `window` | Focus, minimize, maximize, restore, close or move a window; ask you to lend your own browser |
 | `input` | Pointer and key events for the few things `act` can't do. On your own screen it moves your pointer |
 | `clipboard` | Read or write the clipboard (your own screen only) |
 | `processes` | Running processes with CPU and memory |
 | `process` | One process: path, command line, parents, children, windows |
 | `system` | CPU, memory, disks, battery, uptime, lock and idle state |
+
+## Posting, mail and your own browser
+
+**Signing in.** clippy's browser starts with no sign-ins. `web action=owner url=...` puts it on
+your screen so you sign in to a site yourself; after that the agent uses the site hidden. The
+agent never types or sees your password.
+
+**Your own browser, by your Yes.** The browser you already use is private to clippy: never read,
+never driven. When a task needs a page you are signed in to there, the agent can ask
+(`window action=ask_owner`). A box on your screen names the browser and the window. Your Yes lends
+that one browser for 10 minutes; after a No it cannot ask again for 5. Password managers and other
+private apps can never be lent.
+
+- While it is lent, the agent can read and click every window and tab of that browser, signed in
+  as you. That includes whatever a password manager extension shows inside it. Lend it for a
+  task, not by habit.
+- Typing there needs that window in front. clippy never takes your keyboard, pointer or
+  foreground for it.
+- Your tabs are yours: a page the agent opens goes in a new tab, and it never closes one.
+
+**The three questions.** Each is a box on your screen that only your own click answers.
+
+| Before | The box shows |
+|---|---|
+| A press that spends | The button and the site |
+| A press that posts or sends as you | The button, the site and the text about to go out |
+| A file going up to a site | The file's name, size and folder, and the site |
+
+`clippy asks` lists them. `clippy asks post off` and `clippy asks upload off` turn those two off.
+Only you can do that, from your own terminal: an agent's shell is refused. The spend question has
+no off switch.
+
+**Know the limits.** Sites have rules about automation, and a site can limit an account that
+posts through a driven browser. clippy goes at a person's pace and never solves a human check,
+but that risk is yours. The questions know a button by its words, on the sites and in the
+languages they carry; a site can word one differently.
 
 ## On the command line
 
@@ -282,11 +327,14 @@ out of what the agent sees and puts you in front of the things that cost money.
 
 - **Private windows.** Known password managers, any browser running on your own profile, and apps
   you add to the private list are shown as `[private]` and nothing more. Their pixels are blacked
-  out of screenshots, OCR and recordings. Password fields are never read anywhere.
+  out of screenshots, OCR and recordings. Password fields are never read anywhere. Your own
+  browser is the one thing here you can lend, by your Yes on a box, for 10 minutes.
 - **Clipboard.** A copy a password manager marked as private is never read.
 - **Purchases.** Before a press on something that reads like buying, paying, bidding or
   subscribing, a Yes / No box appears on your screen naming the button and the site. Only a real
   click from you answers Yes; the agent cannot press it.
+- **Posts and uploads.** Before a press that posts or sends as you, and before a file of yours
+  goes up to a site, the same box asks, with what is about to go out.
 - **Launch rules.** The agent cannot start a password manager, or a browser on your own profile,
   through clippy.
 - **Secrets on command lines** are masked in process lists.
@@ -386,6 +434,12 @@ It is named for being a helper on your desktop.
 **Which agents does it work with?** Any MCP client that can start a local program: Claude Code,
 Codex, Cursor, Claude Desktop, VS Code, Gemini CLI and others. It also works with no agent at all,
 from a terminal.
+
+**Can it use the browser I'm already signed in to?** Only when you say Yes to a box on your
+screen, and then for 10 minutes. Otherwise it uses its own.
+
+**Will it post or send without asking me?** No, unless you turn that question off yourself with
+`clippy asks post off`.
 
 **Does it need administrator rights?** No. It installs and runs as you.
 

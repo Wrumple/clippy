@@ -636,7 +636,9 @@ pub fn call_here(ctx: &mut Ctx, name: &str, args: Value) -> Res {
         }
         let watch = changes::acts(name, &args);
         let before = watch.then(changes::Seen::now);
-        let r = match (t.run)(ctx, &args) {
+        // an MCP server's call on the owner's desktop: a refusal of their browser names the ask
+        let offer = !ctx.cli && ctx.desk.is_none() && !ctx.ai_session;
+        let r = match crate::grant::offering(offer, || (t.run)(ctx, &args)) {
             Ok(r) => r,
             Err(e) => Res::err(e),
         };

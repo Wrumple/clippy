@@ -213,6 +213,12 @@ pub fn cloaked(h: HWND) -> bool {
     }
 }
 
+/// Whether a window shows (it and its parents are visible).
+pub fn visible(h: HWND) -> bool {
+    // SAFETY: a pure query; a stale handle is not visible.
+    unsafe { IsWindowVisible(h).as_bool() }
+}
+
 pub fn is_window(h: HWND) -> bool {
     // SAFETY: a pure check on any value.
     unsafe { IsWindow(Some(h)).as_bool() }
@@ -498,11 +504,20 @@ pub fn resolve(want: &Value, private: &Private) -> Result<Win, String> {
                 )
             });
         }
-        if private.has(pid_of(hw)) {
-            return Err(format!(
+        let pid = pid_of(hw);
+        if private.has(pid) {
+            let mut no = format!(
                 "that window is private ({}): it is never shown or touched",
                 crate::ext::brand().private_kind()
-            ));
+            );
+            // the owner may lend their own browser (grant.rs): said where the ask works
+            if private.grantable.contains_key(&pid)
+                && let Some(hint) = crate::grant::hint(root_of(hw).0 as isize)
+            {
+                no.push_str("; ");
+                no.push_str(&hint);
+            }
+            return Err(no);
         }
         // SAFETY: a pure query.
         let root = unsafe { GetAncestor(hw, GA_ROOT) };
@@ -754,7 +769,7 @@ pub fn act(h: HWND, action: &str, a: &Value) -> Result<String, String> {
                 Ok(format!("now [{}]", frame_of(h).short()))
             }
             other => Err(format!(
-                "window action {other:?}: use focus, minimize, maximize, restore, close or move"
+                "window action {other:?}: use focus, minimize, maximize, restore, close, move or ask_owner"
             )),
         }
     }

@@ -30,7 +30,9 @@ pub fn acts(name: &str, a: &Value) -> bool {
             action,
             "read" | "get_text" | "text" | "scroll_into_view" | "show"
         ),
-        "input" | "window" => true,
+        "input" => true,
+        // asking the owner changes no window (their yes un-hides one: not a change it made)
+        "window" => action != "ask_owner",
         "apps" => matches!(action, "close" | "stop"),
         "web" => matches!(
             action,

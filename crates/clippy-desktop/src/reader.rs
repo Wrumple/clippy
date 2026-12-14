@@ -810,20 +810,42 @@ pub fn sign_in_url(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
     let rest = u.split_once("://").map_or(u.as_str(), |(_, r)| r);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let query = rest.split_once('?').map_or("", |(_, q)| q);
     let path = path.split(['?', '#']).next().unwrap_or("");
-    [
-        "accounts.google.com",
-        "login.live.com",
-        "login.microsoftonline.com",
-        "signin.ebay.com",
-    ]
-    .contains(&host)
+    // x.com's sign-in sends a signed-out visitor to /i/jf/onboarding/web?...&mode=login
+    query.split(['&', '#']).any(|kv| kv == "mode=login")
+        || [
+            "accounts.google.com",
+            "login.live.com",
+            "login.microsoftonline.com",
+            "signin.ebay.com",
+        ]
+        .contains(&host)
         || path.split('/').any(|seg| {
             matches!(
                 seg,
                 "signin" | "sign-in" | "sign_in" | "login" | "log-in" | "login.php"
             )
         })
+}
+
+/// Whether the top of a page is a sign-in form: a line that starts "Log in" / "Sign in" (or
+/// "Log into ...") among its first twelve and a password box (pure).
+pub fn sign_in_form(plain: &str) -> bool {
+    let lines: Vec<String> = plain
+        .lines()
+        .take(40)
+        .map(|l| l.trim_start_matches(['#', ' ', '-', '[']).to_lowercase())
+        .collect();
+    let heads = lines.iter().take(12).any(|l| {
+        ["log in", "log into", "login", "sign in", "sign into"]
+            .iter()
+            .any(|w| l.starts_with(w) && !l.contains("]("))
+    });
+    heads
+        && lines
+            .iter()
+            .any(|l| l.starts_with("password:") || l.starts_with("edit: password"))
 }
 
 #[cfg(test)]
@@ -1170,6 +1192,25 @@ mod tests {
         ] {
             assert!(!sign_in_url(no), "{no}");
         }
+        assert!(sign_in_url(
+            "https://x.com/i/jf/onboarding/web?redirect_after_login=%2Fcompose%2Fpost&mode=login"
+        ));
+        assert!(!sign_in_url("https://x.com/search?q=mode%3Dlogin"));
+        // a sign-in form on a site's home page (Instagram's, signed out)
+        assert!(sign_in_form(
+            "## Log into Instagram\n[edit: Mobile number, username or email]\n[edit: Password]\n[button: Log in]"
+        ));
+        assert!(sign_in_form("Sign in\nEmail\n[edit: Password]"));
+        assert!(sign_in_form(
+            "Log into Instagram\n[edit: Mobile number, username or email] Mobile number, username or email\n[password: Password] Password\n[button: Log In (disabled)]"
+        ));
+        // a shop's Sign in link, a page about passwords: no
+        assert!(!sign_in_form(
+            "[Sign in](e3)\n## Today's deals\n[button: Add to Cart]"
+        ));
+        assert!(!sign_in_form(
+            "## How to pick a password\nA long one is best"
+        ));
     }
 
     #[test]

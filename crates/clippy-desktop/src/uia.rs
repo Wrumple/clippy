@@ -190,6 +190,44 @@ unsafe fn ints(sa: *mut SAFEARRAY) -> Option<Vec<i32>> {
     }
 }
 
+/// What UI Automation shows of an editable element of a page ([`Uia::editor_facts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorFacts {
+    /// Its control type's name ("Edit", "Group").
+    pub kind: &'static str,
+    /// Its value can be set.
+    pub editable: bool,
+    pub password: bool,
+    /// It has a text pattern.
+    pub text: bool,
+    /// It has an element inside it. A browser shows a plain `<input>` / `<textarea>` as one
+    /// element with nothing inside; a rich editor's text is paragraphs and runs inside it.
+    pub children: bool,
+    /// It says it holds several lines (`aria-multiline`, a `<textarea>`).
+    pub multiline: bool,
+    /// It holds no text now.
+    pub empty: bool,
+}
+
+/// Whether text goes into this element of a page by typing (the page's script hears each
+/// character) rather than by setting its value (heard by nothing on a rich editor: the post
+/// button stays off, or the text is thrown away at the next key) (pure). A rich editor: an
+/// editable element that is no text box by type, or a text box with an element inside, or an
+/// empty one that holds several lines (an empty `<textarea>` is typed too: it hears that as
+/// well). Never a password box.
+pub fn types_into(f: &EditorFacts) -> bool {
+    if f.password || !(f.editable || f.text) {
+        return false;
+    }
+    match f.kind {
+        "Group" | "Custom" | "Pane" | "Text" => f.editable,
+        "Edit" => f.children || (f.empty && f.multiline),
+        // the page itself is a Document too: only an editable one is an editor
+        "Document" => f.editable && (f.children || f.empty),
+        _ => false,
+    }
+}
+
 /// An element and what was read about it in one go.
 #[derive(Clone)]
 pub struct Node {
@@ -1645,6 +1683,84 @@ impl Uia {
         )
     }
 
+    /// [`Self::take_focus`] through the element's accessible "take focus" only, never
+    /// SetFocus: on the owner's desktop SetFocus wins the foreground with a key press. For a
+    /// page's element in a window already in front.
+    pub fn take_focus_quietly(
+        &self,
+        el: &IUIAutomationElement,
+        root: &IUIAutomationElement,
+    ) -> bool {
+        focus_taken(
+            &mut || {
+                // SAFETY: a pattern call on a live element, bounded by UIA's timeouts.
+                unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    )
+                    .is_ok_and(|p| p.Select(SELFLAG_TAKEFOCUS).is_ok())
+                }
+            },
+            &mut || {
+                self.focused_in(root)
+                    .is_some_and(|f| self.within(&f.el, el))
+            },
+            std::time::Duration::from_millis(400),
+        )
+    }
+
+    /// What tells a page's rich editor (a box a site's script runs: X's, Gmail's) from a plain
+    /// `<input>` / `<textarea>`, as UI Automation shows it ([`types_into`]).
+    pub fn editor_facts(&self, el: &IUIAutomationElement) -> Result<EditorFacts, String> {
+        let n = self.current(el)?;
+        // SAFETY: UIA calls on a live element, bounded by the timeouts set in `new`.
+        let (children, aria) = unsafe {
+            let children = self
+                .a
+                .RawViewWalker()
+                .ok()
+                .and_then(|w| w.GetFirstChildElement(el).ok())
+                .is_some();
+            let aria = el
+                .GetCurrentPropertyValue(UIA_AriaPropertiesPropertyId)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            (children, aria)
+        };
+        Ok(EditorFacts {
+            kind: type_name(n.ctype),
+            editable: n.can_value && !n.readonly,
+            password: n.password,
+            text: n.has_text,
+            children,
+            multiline: aria
+                .split(';')
+                .any(|p| p.trim().eq_ignore_ascii_case("multiline=true")),
+            empty: n.value.as_deref().is_none_or(|v| v.trim().is_empty()),
+        })
+    }
+
+    /// Select the text of an editable element through its text pattern (no key is pressed):
+    /// all of it (`all`), else none with the caret at its end.
+    pub fn select_text(&self, el: &IUIAutomationElement, all: bool) -> Result<(), String> {
+        // SAFETY: pattern calls on a live element, bounded by UIA's timeouts.
+        unsafe {
+            let tp: IUIAutomationTextPattern = el
+                .GetCurrentPatternAs(UIA_TextPatternId)
+                .map_err(|_| "it has no text to select (no text pattern)".to_string())?;
+            let r = tp.DocumentRange().map_err(err)?;
+            if !all {
+                r.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_Start,
+                    &r,
+                    TextPatternRangeEndpoint_End,
+                )
+                .map_err(err)?;
+            }
+            r.Select().map_err(err)
+        }
+    }
+
     /// Every named button, link and menu item under `win` with its access key as UI Automation
     /// gives it (`"Alt+b"`, "" for none), None where it could not be read: what an Alt+letter
     /// combo may press (gate.rs `access_key_spends`).
@@ -2359,6 +2475,43 @@ fn patterns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page's rich editor is typed into (its script hears each character); a plain box gets
+    /// its value set (it hears that); a password box and the page itself are neither.
+    #[test]
+    fn a_rich_editor_is_typed_into_and_a_plain_box_is_set() {
+        let f = |kind: &'static str, children: bool, multiline: bool, empty: bool| EditorFacts {
+            kind,
+            editable: true,
+            password: false,
+            text: true,
+            children,
+            multiline,
+            empty,
+        };
+        // X's post box, Gmail's body: a text box with paragraphs inside
+        assert!(types_into(&f("Edit", true, true, false)));
+        assert!(types_into(&f("Edit", true, false, false)));
+        // an empty one that holds several lines (an empty <textarea> hears typing too)
+        assert!(types_into(&f("Edit", false, true, true)));
+        // an editable element that is no text box by type: contenteditable with no role
+        assert!(types_into(&f("Group", false, false, true)));
+        // a plain <input>, a <textarea> with text: their value is set
+        assert!(!types_into(&f("Edit", false, false, true)));
+        assert!(!types_into(&f("Edit", false, false, false)));
+        assert!(!types_into(&f("Edit", false, true, false)));
+        // a password box never
+        let mut pw = f("Edit", true, true, false);
+        pw.password = true;
+        assert!(!types_into(&pw));
+        // the page itself (a Document whose value is its address, read-only)
+        let mut page = f("Document", true, false, false);
+        page.editable = false;
+        assert!(!types_into(&page));
+        // a combo box, a slider: never
+        assert!(!types_into(&f("ComboBox", false, false, true)));
+        assert!(!types_into(&f("Slider", false, false, true)));
+    }
 
     /// Keys go only where the focus is seen to be: a refused ask, or an ask that went through
     /// with the focus left elsewhere, is a "no" after a second try; a late focus is a "yes".

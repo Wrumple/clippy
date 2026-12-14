@@ -2387,6 +2387,13 @@ pub struct Private {
     /// Why each root pid is private ("keepassxc.exe", the extension's label): shown in the
     /// window list.
     pub why: HashMap<u32, String>,
+    /// The processes that are private only as a browser on the owner's own profile, each with
+    /// the first process of that browser (the root of its tree): what the owner may lend
+    /// (`grant.rs`). Never a browser on a folder of its own that a private process started.
+    pub grantable: HashMap<u32, u32>,
+    /// The processes of the browser the owner lent: left out of [`Private::pids`] while the
+    /// grant lasts.
+    pub granted: HashSet<u32>,
 }
 
 impl Private {
@@ -2398,25 +2405,77 @@ impl Private {
     }
 }
 
-/// Which processes are private right now, from one snapshot.
+/// Which processes are private right now, from one snapshot (with the grant in force, if any).
 pub fn scan_with(procs: &[Proc]) -> Private {
-    scan_core(
+    let grant = crate::grant::current();
+    #[allow(unused_mut)]
+    let mut p = scan_granted(
         procs,
         &command_line,
         &image_path,
         &mut created,
         &profile_signed_in,
-    )
+        grant.as_ref(),
+        std::time::Instant::now(),
+    );
+    #[cfg(test)]
+    for (root, members, lent) in TEST_OWNERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for m in members {
+            if *lent {
+                p.pids.remove(m);
+                p.why.remove(m);
+                p.granted.insert(*m);
+            } else {
+                p.pids.insert(*m);
+                p.why.insert(*m, "msedge.exe (owner's logins)".into());
+                p.grantable.insert(*m, *root);
+            }
+        }
+    }
+    p
 }
 
-/// [`scan_with`] with the lookups given (the tests pass tables of their own). `signed_in`:
-/// whether a browser's own profile folder holds an account ([`profile_signed_in`]).
+/// A test's browser taken as one on the owner's own profile: (its first process, its
+/// processes, lent by the owner). Only browsers the tests started: the scan of every other
+/// process is as it is.
+#[cfg(test)]
+pub static TEST_OWNERS: std::sync::Mutex<Vec<(u32, Vec<u32>, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`scan_with`] with the lookups given (the tests pass tables of their own) and no grant.
+/// `signed_in`: whether a browser's own profile folder holds an account
+/// ([`profile_signed_in`]).
 pub fn scan_core(
     procs: &[Proc],
     command_line: &dyn Fn(u32) -> Option<String>,
     image_path: &dyn Fn(u32) -> Option<String>,
     created: &mut dyn FnMut(u32) -> u64,
     signed_in: &dyn Fn(&str) -> bool,
+) -> Private {
+    scan_granted(
+        procs,
+        command_line,
+        image_path,
+        created,
+        signed_in,
+        None,
+        std::time::Instant::now(),
+    )
+}
+
+/// [`scan_core`] with the owner's grant (`grant.rs`) as of `now`: while it is in time, and its
+/// process is still the one it was given for (same creation time) and still a browser on the
+/// owner's own profile that may be lent, that browser's whole tree is left out of the private
+/// set. Nothing else changes: another browser, a password manager, the extension's private
+/// processes, clippy's question and the handed browser stay private.
+pub fn scan_granted(
+    procs: &[Proc],
+    command_line: &dyn Fn(u32) -> Option<String>,
+    image_path: &dyn Fn(u32) -> Option<String>,
+    created: &mut dyn FnMut(u32) -> u64,
+    signed_in: &dyn Fn(&str) -> bool,
+    grant: Option<&crate::grant::Grant>,
+    now: std::time::Instant,
 ) -> Private {
     let extra = extra_names();
     let own = crate::ext::brand().exe().to_ascii_lowercase();
@@ -2427,6 +2486,10 @@ pub fn scan_core(
     };
     let mut p = Private::default();
     let mut roots = Vec::new();
+    // the browsers private as the owner's logins (and for no other reason), and of those the
+    // ones on the owner's own profile (not a folder of their own that holds an account)
+    let mut owners: HashSet<u32> = HashSet::new();
+    let mut defaults: HashSet<u32> = HashSet::new();
     // what a process's file is, when its name says nothing: a renamed copy of a password
     // manager (its version resource), a browser under another name (what sits beside it)
     let mut families: HashMap<u32, Family> = HashMap::new();
@@ -2465,7 +2528,12 @@ pub fn scan_core(
                     Family::Chromium => chromium_profile_folder(&c),
                     Family::Gecko => None,
                 };
-                if on_owner_profile(f, &c) || folder.is_some_and(|f| signed_in(&f)) {
+                let default = on_owner_profile(f, &c);
+                if default || folder.is_some_and(|f| signed_in(&f)) {
+                    owners.insert(pr.pid);
+                    if default {
+                        defaults.insert(pr.pid);
+                    }
                     Some(format!("{} (owner's logins)", pr.name))
                 } else if c.contains(HANDED_SWITCH) {
                     // clippy's browser while the owner signs in to a shop in it: what they
@@ -2503,12 +2571,40 @@ pub fn scan_core(
     }
     let mut born: HashMap<u32, u64> = HashMap::new();
     let mut when = |pid: u32| *born.entry(pid).or_insert_with(|| created(pid));
+    let parent_of: HashMap<u32, u32> = procs.iter().map(|pr| (pr.pid, pr.ppid)).collect();
+    let name_of: HashMap<u32, &str> = procs.iter().map(|pr| (pr.pid, pr.name.as_str())).collect();
+    // each owner's browser process with the first process of its browser: up through parents of
+    // the same program that are the owner's browser too, each born before its child (every
+    // process of the owner's Edge is one by its own line; Chrome that Edge started is not Edge)
+    let mut grantable: HashMap<u32, u32> = HashMap::new();
+    for &r in &owners {
+        let mut top = r;
+        for _ in 0..64 {
+            let Some(&up) = parent_of.get(&top) else {
+                break;
+            };
+            let same = name_of
+                .get(&up)
+                .zip(name_of.get(&top))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            if up == top || !owners.contains(&up) || !same {
+                break;
+            }
+            let (ut, tt) = (when(up), when(top));
+            if ut == 0 || tt == 0 || ut > tt {
+                break;
+            }
+            top = up;
+        }
+        grantable.insert(r, top);
+    }
     let mut stack = roots;
     while let Some(parent) = stack.pop() {
         let Some(children) = kids.get(&parent) else {
             continue;
         };
         let (pt, label) = (when(parent), p.label(parent).to_string());
+        let tree = grantable.get(&parent).copied();
         for &c in children {
             if p.pids.contains(&c) {
                 continue;
@@ -2517,11 +2613,59 @@ pub fn scan_core(
             if pt != 0 && ct != 0 && ct >= pt {
                 p.pids.insert(c);
                 p.why.insert(c, label.clone());
+                if let Some(t) = tree {
+                    grantable.insert(c, t);
+                }
                 stack.push(c);
             }
         }
     }
+    // a browser on a folder of its own that a private process itself started (the private
+    // app's own browser, come up signed in) is that app's: never lent. One on the owner's own
+    // profile is the owner's whoever started it (a link a private app opened, a taskbar that is
+    // a private app's): Windows starts it once and every later window of theirs joins it
+    let tops: HashSet<u32> = grantable.values().copied().collect();
+    for t in tops {
+        if defaults.contains(&t) {
+            continue;
+        }
+        let Some(&up) = parent_of.get(&t) else {
+            continue;
+        };
+        let (ut, tt) = (when(up), when(t));
+        if up != t && ut != 0 && tt != 0 && ut <= tt && p.pids.contains(&up) {
+            grantable.retain(|_, v| *v != t);
+        }
+    }
+    // the owner's grant: that browser's tree, while it is in time and the same process
+    if let Some(g) = grant
+        && now < g.until
+        && g.born != 0
+        && grantable.get(&g.pid) == Some(&g.pid)
+        && when(g.pid) == g.born
+    {
+        let lent: Vec<u32> = grantable
+            .iter()
+            .filter(|(_, t)| **t == g.pid)
+            .map(|(pid, _)| *pid)
+            .collect();
+        for pid in lent {
+            p.pids.remove(&pid);
+            p.why.remove(&pid);
+            grantable.remove(&pid);
+            p.granted.insert(pid);
+        }
+    }
+    p.grantable = grantable;
     p
+}
+
+/// A program file's product name from its version resource ("Microsoft Edge"), None when it
+/// has none.
+pub fn product_of(path: &str) -> Option<String> {
+    version_strings(path)
+        .map(|(_, product, _)| product.trim().to_string())
+        .filter(|p| !p.is_empty())
 }
 
 pub fn scan() -> Private {
