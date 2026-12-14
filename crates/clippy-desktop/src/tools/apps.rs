@@ -269,28 +269,30 @@ fn adopts(
 /// (`<settings folder>\\browser-<name>`) and its agent switches first.
 pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
     let given = arg_str(a, "command").unwrap_or("").trim().to_string();
-    let folder = |exe: &str| crate::web::profile(exe);
+    // the folder web gives the same program (one browser, one folder)
+    let (prog, _) = crate::desktop::split_program(&given);
+    let folder = |exe: &str| crate::web::profile_of_key(&crate::browser::launch_key(prog, exe));
     // the DevTools port (loopback) only while the owner's setting allows it: it is there for
     // the page's live picture on the hidden desktop, and any program of this PC can use it
     let devtools = crate::desktop::devtools_enabled();
     let port = crate::web::devtools_port(devtools);
-    let Some(line) = private::agent_browser_line(&given, &folder, port) else {
-        return launch_line(ctx, a);
+    let (line, gecko) = match private::agent_browser_line(&given, &folder, port) {
+        Some(l) => (l, false),
+        None => match private::gecko_browser_line(&given, &folder) {
+            Some(l) => (l, true),
+            None => return launch_line(ctx, a, true),
+        },
     };
-    #[cfg(test)]
-    let line = match *crate::web::TEST_SWITCH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        Some(s) => line.replacen(" --no-first-run", &format!(" {s} --no-first-run"), 1),
-        None => line,
-    };
+    if gecko && let Some(f) = private::profile_folder(private::Family::Gecko, &line) {
+        crate::browser::prepare_gecko(std::path::Path::new(&f))?;
+    }
+    let line = crate::web::with_test_switch(line);
     let mut a2 = a.clone();
     a2["command"] = json!(line);
-    let mut r = launch_line(ctx, &a2)?;
+    let mut r = launch_line(ctx, &a2, true)?;
     if let Some(Part::Text(t)) = r.parts.first_mut() {
         t.push_str("\nOn a profile folder of its own (none of the owner's logins), with the switches an agent's browser needs");
-        if !devtools {
+        if !devtools && !gecko {
             t.push_str(&format!(
                 "\nNo DevTools port ({} devtools is off): a picture of its page here is a still; ui_tree, act and web read and drive it live",
                 brand().program
@@ -300,7 +302,20 @@ pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
     Ok(r)
 }
 
-fn launch_line(ctx: &mut Ctx, a: &Value) -> R {
+/// Start clippy's own browser for `web`: `line` is one [`private::agent_browser_line`] or
+/// [`private::gecko_browser_line`] made. As a launch, without the look at its picture (a page
+/// that is still loading is blank, and `web` reads the page, never its picture).
+pub fn launch_web(ctx: &mut Ctx, line: &str, wait_ms: u64) -> R {
+    launch_line(
+        ctx,
+        &json!({"command": line, "wait_ms": wait_ms, "fallback": false}),
+        false,
+    )
+}
+
+/// `judge`: look at the new window's picture (black, one colour) and say or act on what it
+/// shows; off for clippy's own browser started by `web`.
+fn launch_line(ctx: &mut Ctx, a: &Value, judge: bool) -> R {
     let cmd = arg_str(a, "command")
         .ok_or("give command")?
         .trim()
@@ -462,7 +477,7 @@ fn launch_line(ctx: &mut Ctx, a: &Value) -> R {
     }
     let mut note = String::new();
     // a browser that pictures its own page is never black, whatever its window draws
-    if crate::cdp::port_of(&w).is_none() {
+    if judge && crate::cdp::port_of(&w).is_none() {
         // a window that can't draw here comes out black, or blank (one colour: a slicer's
         // OpenGL window is a white page): look twice, a moment apart. A
         // Chromium window is blank while its page loads and is not judged by that

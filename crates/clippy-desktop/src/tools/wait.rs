@@ -110,6 +110,10 @@ pub fn wait_for(ctx: &mut Ctx, a: &Value) -> R {
         let ctype = arg_str(a, "type").and_then(uia::type_id);
         let u = ctx.uia()?;
         let root = u.window(w.h())?;
+        // a window that turns private while it is waited on (the owner's lent browser gone to
+        // its own settings) is read no more
+        let mut walled = None;
+        let lent = p.granted.contains(&w.pid);
         let got = crate::wait::until(
             timeout,
             Duration::from_millis(250),
@@ -118,6 +122,13 @@ pub fn wait_for(ctx: &mut Ctx, a: &Value) -> R {
                 if !win::is_window(w.h()) {
                     return Some(None);
                 }
+                if lent {
+                    let now = private::scan();
+                    if now.has(w.pid) || !now.granted.contains(&w.pid) {
+                        walled = Some(now.refusal(w.pid));
+                        return Some(None);
+                    }
+                }
                 u.find(&root, &p, Some(&name), ctype, None, None, false, 1)
                     .ok()?
                     .into_iter()
@@ -125,6 +136,9 @@ pub fn wait_for(ctx: &mut Ctx, a: &Value) -> R {
                     .map(Some)
             },
         );
+        if let Some(why) = walled {
+            return Err(why);
+        }
         return match got {
             Some(Some(n)) => Ok(Res::text(format!(
                 "{} {} (after {})",
@@ -160,6 +174,9 @@ pub fn wait_for(ctx: &mut Ctx, a: &Value) -> R {
             }
             None => None,
         };
+        // a window that turns private while it is waited on (the owner's lent browser gone to
+        // its own settings) is read no more, and the wait says why
+        let mut walled = None;
         let got = crate::wait::until(
             timeout,
             Duration::from_millis(600),
@@ -170,7 +187,13 @@ pub fn wait_for(ctx: &mut Ctx, a: &Value) -> R {
                         if !win::is_window(w.h()) {
                             return Some(None);
                         }
-                        let w = win::resolve(&json!(hwnd_hex(w.hwnd)), &private::scan()).ok()?;
+                        let w = match win::resolve(&json!(hwnd_hex(w.hwnd)), &private::scan()) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                walled = Some(e);
+                                return Some(None);
+                            }
+                        };
                         let p = window_pic(&w, false).ok()?;
                         (p.img, p.origin)
                     }
@@ -183,6 +206,9 @@ pub fn wait_for(ctx: &mut Ctx, a: &Value) -> R {
                 crate::ocr::find(&lines, &text).into_iter().next().map(Some)
             },
         );
+        if let Some(why) = walled {
+            return Err(why);
+        }
         return match got {
             Some(Some((t, r))) => {
                 let (cx, cy) = r.center();
@@ -228,8 +254,9 @@ fn wait_ref(ctx: &mut Ctx, a: &Value, r: &str, timeout: Duration) -> R {
     let e = ctx.refs.get(r).cloned().ok_or_else(|| {
         format!("unknown ref {r} (refs come from ui_tree, find_elements or screenshot marks)")
     })?;
-    if private::scan().has(win::pid_of(HWND(e.hwnd as *mut _))) {
-        return Err("that element is in a private window".into());
+    let (p, pid) = (private::scan(), win::pid_of(HWND(e.hwnd as *mut _)));
+    if p.has(pid) {
+        return Err(p.refusal(pid));
     }
     let u = ctx.uia()?;
     // only "gone", "closed" or "changed" mean the element left: a hung app's timeout or an

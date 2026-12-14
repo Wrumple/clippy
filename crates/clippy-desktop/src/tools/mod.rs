@@ -642,6 +642,11 @@ pub fn call_here(ctx: &mut Ctx, name: &str, args: Value) -> Res {
             Ok(r) => r,
             Err(e) => Res::err(e),
         };
+        // a key, a press or a page change may have taken a window of the lent browser to one
+        // of its own pages before its title says so: the next scan reads it again
+        if matches!(name, "input" | "act" | "web") {
+            crate::web::forget_own_pages();
+        }
         let r = match before {
             Some(b) => changes::tell(ctx, b, r),
             None => r,

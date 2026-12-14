@@ -24,8 +24,9 @@ fn element(
         let e = ctx.refs.get(r).cloned().ok_or_else(|| {
             format!("unknown ref {r} (refs come from ui_tree, find_elements or screenshot marks)")
         })?;
-        if p.has(win::pid_of(HWND(e.hwnd as *mut _))) {
-            return Err("that element is in a private window".into());
+        let pid = win::pid_of(HWND(e.hwnd as *mut _));
+        if p.has(pid) {
+            return Err(p.refusal(pid));
         }
         let u = ctx.uia()?;
         return Ok((e.hwnd, u.resolve_item(&e)?));
@@ -380,6 +381,16 @@ fn in_browser(h: HWND) -> bool {
     browser_window(own_top(h))
 }
 
+/// The family of the browser whose window holds `h`: Firefox's by its window class, else
+/// Chromium's.
+pub(crate) fn family_of_window(h: HWND) -> private::Family {
+    if win::class_of(own_top(h)) == "MozillaWindowClass" {
+        private::Family::Gecko
+    } else {
+        private::Family::Chromium
+    }
+}
+
 /// Whether keys meant for window `top` would land in a window `is` tells: `top` itself, the
 /// window holding its keyboard focus, or (on the owner's screen, where real keys go to the
 /// front window) the one in front.
@@ -404,10 +415,23 @@ fn keys_refusal(ctx: &mut Ctx, top: HWND, list: &[String]) -> Option<&'static st
     if !list.iter().all(|k| crate::gate::picker_key_allows(k)) && keys_reach_picker(top) {
         return Some(crate::gate::PICKER);
     }
-    if list.iter().any(|k| crate::gate::closes_browser_key(k)) && keys_reach(top, &lent_window) {
+    // each browser family's own keys, by the window they would land in (the keys first: the
+    // lent check takes a look at every process)
+    let closes = |h: HWND| {
+        list.iter()
+            .any(|k| crate::gate::closes_browser_key(k, family_of_window(h)))
+            && lent_window(h)
+    };
+    if keys_reach(top, &closes) {
         return Some(crate::grant::THEIRS);
     }
-    if list.iter().any(|k| crate::gate::opens_devtools_key(k)) && keys_reach(top, &in_browser) {
+    let devtools = |h: HWND| {
+        in_browser(h)
+            && list
+                .iter()
+                .any(|k| crate::gate::opens_devtools_key(k, family_of_window(h)))
+    };
+    if keys_reach(top, &devtools) {
         return Some(crate::gate::DEVTOOLS);
     }
     if !list.is_empty() && typing_reaches_devtools(ctx, top) {
@@ -437,15 +461,25 @@ fn press_refusal(
     if !in_browser(h) {
         return Ok(None);
     }
+    let lent = lent_window(h);
     let u = ctx.uia()?;
-    let page = u.page_of(el);
+    // in the owner's browser a page that can't be told is not used (it may be their settings)
+    let page = match u.page_of_checked(el) {
+        uia::PageOf::Page(p) => Some(p),
+        uia::PageOf::Frame => None,
+        uia::PageOf::Unknown if lent => return Ok(Some(PAGE_UNKNOWN)),
+        uia::PageOf::Unknown => None,
+    };
     if devtools_window(h) || page.as_deref().is_some_and(crate::gate::devtools_url) {
         return Ok(Some(crate::gate::DEVTOOLS));
+    }
+    // the owner's browser's own pages (settings, saved passwords): not read, not used
+    if lent && page.as_deref().is_some_and(crate::gate::browser_page) {
+        return Ok(Some(crate::gate::BROWSER_PAGE));
     }
     if matches!(action, "read" | "get_text" | "text" | "get" | "value") {
         return Ok(None);
     }
-    let lent = lent_window(h);
     if lent && matches!(action, "close") {
         return Ok(Some(crate::grant::THEIRS));
     }
@@ -467,6 +501,10 @@ fn press_refusal(
     if lent && page.is_none() && crate::gate::closes_from_frame(&n.name, kind) {
         return Ok(Some(crate::grant::THEIRS));
     }
+    // the frame's menu items that open the browser's own pages (its settings, passwords)
+    if lent && page.is_none() && crate::gate::opens_browser_page_item(&n.name, kind) {
+        return Ok(Some(crate::gate::BROWSER_PAGE));
+    }
     if crate::gate::paste_item(&n.name, kind) && crate::clip::holds_file_or_picture() {
         return Ok(Some(crate::gate::PASTE));
     }
@@ -485,10 +523,17 @@ fn typing_reaches_devtools(ctx: &mut Ctx, top: HWND) -> bool {
     let Ok(u) = ctx.uia() else {
         return false;
     };
-    u.focused()
-        .and_then(|f| u.page_of(&f.el))
-        .is_some_and(|url| crate::gate::devtools_url(&url))
+    // in the owner's browser a page that can't be told counts as the tools' (nothing is typed)
+    match u.focused().map(|f| u.page_of_checked(&f.el)) {
+        Some(uia::PageOf::Page(url)) => crate::gate::devtools_url(&url),
+        Some(uia::PageOf::Unknown) => keys_reach(top, &lent_window),
+        Some(uia::PageOf::Frame) | None => false,
+    }
 }
+
+/// What a press or typing in the owner's browser answers when the page its element is in
+/// can't be told.
+pub(crate) const PAGE_UNKNOWN: &str = "the browser didn't say which page that element is in, so nothing was done there (it may be one of its own pages). Read the page again (web action=read) and try again";
 
 /// What clippy says when text would have to be typed into a window that is not in front on the
 /// owner's own screen (it never takes their foreground, keyboard or pointer for it).
@@ -803,33 +848,9 @@ fn address_of(ctx: &mut Ctx, top: HWND) -> String {
     let Ok(w) = u.window(top) else {
         return String::new();
     };
-    if firefox(top) {
-        // Firefox's own toolbars are a Document too (chrome://...): the page is the largest
-        // Document whose value is a web or file address
-        let docs = u
-            .find(
-                &w,
-                &private::scan(),
-                None,
-                Some(UIA_DocumentControlTypeId.0),
-                None,
-                None,
-                false,
-                64,
-            )
-            .unwrap_or_default();
-        let found: Vec<(String, i64)> = docs
-            .into_iter()
-            .filter_map(|d| {
-                let area = i64::from(d.rect.w().max(0)) * i64::from(d.rect.h().max(0));
-                d.value.map(|v| (v, area))
-            })
-            .collect();
-        return crate::gate::page_address(&found).unwrap_or_default();
-    }
-    u.page_doc(&w, win::page_rect(top))
-        .and_then(|d| d.value)
-        .unwrap_or_default()
+    // the page `web read` reads: Firefox's own interface is a Document too, and one of its own
+    // pages (about:logins) is that page as much as a web page is
+    u.shown_page_address(&w, top).unwrap_or_default()
 }
 
 fn firefox(top: HWND) -> bool {

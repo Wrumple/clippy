@@ -16,6 +16,7 @@ const COMMANDS: &[&str] = &[
     "doctor",
     "headless",
     "devtools",
+    "browser",
     "asks",
     "tools",
     "help",
@@ -43,6 +44,7 @@ fn usage() -> String {
          {p} doctor                   check what the tools need on this PC, one line each\n\
          {p} headless [on|off]        the Headless apps setting (on: tools work on a hidden desktop)\n\
          {p} devtools [on|off]        whether clippy's browser has a DevTools port (on: live page pictures)\n\
+         {p} browser [name|path|auto] which browser web uses (auto: the PC's default), and the ones found\n\
          {p} asks [post|upload on|off] the owner's questions before a post or an upload (on)\n",
         brand().version,
         brand().bin_dir
@@ -637,6 +639,51 @@ fn devtools_cmd(arg: Option<&str>) -> i32 {
     }
 }
 
+/// `browser [<name>|<path>|auto]`: which browser `web` uses and every supported one found, or
+/// set it. The words after `browser` are one path (a path may hold spaces).
+#[cfg(windows)]
+fn browser_cmd(rest: &[String]) -> i32 {
+    let word = rest.join(" ");
+    let word = word.trim();
+    if word.is_empty() || word.eq_ignore_ascii_case("status") {
+        println!("{}", crate::browser::report());
+        return 0;
+    }
+    match crate::browser::set(word) {
+        Ok(None) => {
+            println!(
+                "web has no browser now (setting: {}): {}",
+                crate::browser::setting(),
+                crate::browser::chosen().err().unwrap_or_default()
+            );
+            0
+        }
+        Ok(Some(c)) => {
+            println!(
+                "web uses {}: {} (setting: {})",
+                c.label(),
+                c.path.display(),
+                crate::browser::setting()
+            );
+            if let Some(running) = crate::web::running_browser()
+                && !running.eq_ignore_ascii_case(&c.key)
+            {
+                println!(
+                    "clippy's browser is running as {}: {} starts after {} web action=close",
+                    crate::browser::by_key(&running).map_or(running.as_str(), |k| k.label),
+                    c.kind.label,
+                    brand().program
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            2
+        }
+    }
+}
+
 /// Why a change to the owner's questions is not taken: it is the OWNER's setting, typed in their
 /// own terminal. Refused when a coding agent is above this process (its shell tool); over MCP
 /// there is no way to it at all. `by_agent` is asked only for a change.
@@ -737,6 +784,8 @@ pub fn run(argv: &[String]) -> i32 {
         Some("headless") => headless_cmd(argv.get(1).map(String::as_str)),
         #[cfg(windows)]
         Some("devtools") => devtools_cmd(argv.get(1).map(String::as_str)),
+        #[cfg(windows)]
+        Some("browser") => browser_cmd(&argv[1..]),
         #[cfg(windows)]
         Some("asks") => asks_cmd(&argv[1..]),
         #[cfg(windows)]

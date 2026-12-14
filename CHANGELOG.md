@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Any browser.** `web` runs Edge, Chrome, Brave, Vivaldi, Opera, Arc and the other Chromium
+  browsers, and Firefox, LibreWolf, Waterfox, Zen and Floorp, as clippy's own browser or as yours
+  when you lend it. `clippy browser` lists the ones on your PC and picks one; an agent can name one
+  for a call (`browser=chrome`). Each has its own sign-ins. Edge and Chrome are tested live;
+  Firefox is used only when named, until it has been tried.
+- A page is read once it has stood still, instead of after a fixed wait: faster on most pages, and
+  a page that fills in late is no longer read empty.
+- A browser you lend that shows one of its own pages (settings, passwords, history, extensions) is
+  private again until it goes back to a site.
 - **Post for you.** `web fill` types into a site's post box the way a person does, so X, Instagram,
   TikTok and Gmail see the text. `web action=upload` puts a file into a page in one call.
 - **Asks before posting and uploading.** A press that posts or sends as you, and a file going up to

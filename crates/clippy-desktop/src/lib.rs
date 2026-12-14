@@ -77,6 +77,8 @@ pub mod util;
 #[cfg(windows)]
 pub mod audio;
 #[cfg(windows)]
+pub mod browser;
+#[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
 pub mod cdp;

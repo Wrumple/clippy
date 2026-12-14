@@ -1,31 +1,47 @@
 //! `web`: clippy's own browser, for looking things up and shopping on the owner's behalf.
 //!
+//! Which browser: any of the Chromium family (Edge, Chrome, Brave, Vivaldi, Opera, Chromium,
+//! Arc, Yandex, Thorium, Whale) or the Firefox family (Firefox, LibreWolf, Waterfox, Zen,
+//! Floorp): the owner's setting (`<program> browser <name|path|auto>`, `browser.rs`; `auto` is
+//! Edge while clippy's Edge profile exists and the owner never chose, else the PC's default
+//! browser for https when it is a Chromium one, else Edge; a Firefox is named), or the one a
+//! call names (`open browser=<name>`, a name only) when none runs yet. One runs at a time (two
+//! running are named, and neither is driven). Each browser has a profile folder of its own
+//! (`<settings folder>\browser-<key>`: Edge's is `browser-msedge`), the same for `launch`.
+//!
 //! What was in the way (tried on a shop's results and a marketplace's listings):
 //! - the browser said it was a robot. `--remote-debugging-port=0` (and `--remote-debugging-pipe`)
 //!   makes Chromium set `navigator.webdriver`, and `--disable-gpu` made it draw with "Microsoft
 //!   Basic Render Driver": both are what a site's bot check looks for. The port is now a free
 //!   one clippy names, and the GPU is the PC's own (`private::agent_browser_line`).
 //! - every agent started on an empty profile: no sign-in, so a marketplace showed its sign-in
-//!   wall. The browser is ONE standing profile (`<settings folder>\browser-msedge`)
-//!   and `action=owner` puts it on the owner's screen for them to sign in to a site, or to pass
-//!   a check that a person is there. Clippy never does either for them.
+//!   wall. The browser is ONE standing profile per browser, and `action=owner` puts it on the
+//!   owner's screen for them to sign in to a site, or to pass a check that a person is there.
+//!   Clippy never does either for them.
 //! - reading a page took `ui_tree` (10,000 tokens for one product) and going to one took
 //!   three calls. `open` / `read` give the page as text (`reader.rs`).
 //!
 //! How it drives the browser: as a screen reader does. The address bar's value is set and Enter
 //! is posted, links and buttons are pressed through UI Automation, Back and Reload are Windows'
-//! own app commands. None of that needs the DevTools port.
+//! own app commands. None of that needs the DevTools port, and all of it is the same in both
+//! families: the window (`Chrome_WidgetWin_*`, Firefox's `MozillaWindowClass`), its address bar
+//! (Chromium's omnibox, Firefox's URL bar), its page (the Document that is not the browser's
+//! own interface), its tabs (the TabItems above the page) and the file dialog its page opens.
 //!
-//! The DevTools port is there for one thing: a LIVE picture of the page on the hidden desktop
-//! (Windows does not redraw a Chromium window there; `cdp.rs` asks the browser for the page's
-//! picture and for its page list, nothing else). It listens on 127.0.0.1 only and asks for no
-//! password: while the browser runs, any program on this PC, under any Windows account, can
-//! drive it, with the sites the owner signed it in to and without the purchase question. So it
-//! is the owner's setting (`<program> devtools on|off`, on by default): off, the browser is
-//! started with no port, everything here works the same, and a picture of the page is a still.
+//! The DevTools port (Chromium only) is there for one thing: a LIVE picture of the page on the
+//! hidden desktop (Windows does not redraw a Chromium window there; `cdp.rs` asks the browser
+//! for the page's picture and for its page list, nothing else). It listens on 127.0.0.1 only and
+//! asks for no password: while the browser runs, any program on this PC, under any Windows
+//! account, can drive it, with the sites the owner signed it in to and without the purchase
+//! question. So it is the owner's setting (`<program> devtools on|off`, on by default): off, the
+//! browser is started with no port, everything here works the same, and a picture of the page
+//! is a still. Firefox is started with none: its page's picture is its window's own.
 //! `web action=close` ends the browser, and so does the end of the MCP session that started it
 //! (from the command line it runs until `web action=close`). The owner's own sign-in browser
 //! (`action=owner`) never has a port.
+//!
+//! The owner's own browser, lent (`window=`, `grant.rs`): either family, the same actions. Its
+//! own pages (settings, passwords, extensions: `gate::browser_page`) are refused there.
 //!
 //! Spending takes the owner's yes (`gate.rs`).
 
@@ -38,9 +54,6 @@ use crate::win::{self, Win};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
-
-/// The browser `web` runs.
-const EXE: &str = "msedge.exe";
 
 /// What the last read showed, so `more` goes on from there.
 #[derive(Default)]
@@ -69,6 +82,7 @@ pub fn schema() -> Value {
             "root": {"type": "string", "description": "read: only under this ref."},
             "to": {"type": ["string", "integer"], "description": "tab: number or title words."},
             "everywhere": {"type": "boolean", "description": "close: on other agents' desktops too."},
+            "browser": {"type": "string", "description": "open: edge, chrome..."},
             "wait_ms": {"type": "integer"}
         },
         "required": ["action"],
@@ -76,16 +90,53 @@ pub fn schema() -> Value {
     })
 }
 
-/// Clippy's browser profile folder for `exe` (`browser-msedge`): the one place its sign-ins live.
-pub fn profile(exe: &str) -> String {
+/// The folder clippy's browser profiles are in: the settings folder.
+fn profile_base() -> std::path::PathBuf {
     // this crate's tests: a folder of the test run's own, never the one the owner signs in to
     #[cfg(test)]
     let base = std::env::temp_dir().join(format!("clippy-test-{}", std::process::id()));
     #[cfg(not(test))]
     let base = crate::desktop::settings_dir().unwrap_or_else(std::env::temp_dir);
-    base.join(format!("browser-{}", exe.trim_end_matches(".exe")))
+    base
+}
+
+/// Clippy's browser profile folder by a program's file name alone (`msedge.exe`:
+/// `browser-msedge`). `launch` names it by what the program is (`browser::launch_key`).
+pub fn profile(exe: &str) -> String {
+    let stem = exe.trim_end_matches(".exe").trim_end_matches(".EXE");
+    profile_of_key(stem)
+}
+
+/// Clippy's browser profile folder for a browser's key (`browser.rs`: `msedge`, `chrome`).
+pub fn profile_of_key(key: &str) -> String {
+    profile_base()
+        .join(format!("browser-{key}"))
         .to_string_lossy()
         .into_owned()
+}
+
+/// The key of a profile folder when it is one of clippy's own (`<base>\browser-<key>`), None
+/// for any other folder (pure).
+fn key_of_folder(folder: &str, base: &std::path::Path) -> Option<String> {
+    let f = std::path::Path::new(folder.trim_end_matches(['\\', '/']));
+    let parent = f.parent()?.to_string_lossy().to_ascii_lowercase();
+    let base = base.to_string_lossy().to_ascii_lowercase();
+    if parent.trim_end_matches(['\\', '/']) != base.trim_end_matches(['\\', '/']) {
+        return None;
+    }
+    let name = f.file_name()?.to_string_lossy().to_ascii_lowercase();
+    name.strip_prefix("browser-")
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+}
+
+/// The live tests' switch in a browser line (tests only; the line as it is otherwise).
+pub fn with_test_switch(line: String) -> String {
+    #[cfg(test)]
+    if let Some(s) = *TEST_SWITCH.lock().unwrap_or_else(|e| e.into_inner()) {
+        return line.replacen(" --no-first-run", &format!(" {s} --no-first-run"), 1);
+    }
+    line
 }
 
 /// A loopback port nothing listens on, for the browser's DevTools (0 if none could be had:
@@ -143,22 +194,39 @@ pub fn target(url: &str) -> Result<String, String> {
     Ok(format!("https://{u}"))
 }
 
-/// The main process of every browser running on clippy's profile (not its renderers).
-fn browser_pids() -> Vec<(u32, u64)> {
-    let folder = profile(EXE).to_ascii_lowercase();
+/// The main process of every browser running on one of clippy's profile folders (not its
+/// renderers or content processes), whichever browser it is: (pid, birth, the folder's key).
+fn browser_procs() -> Vec<(u32, u64, String)> {
+    let base = profile_base();
     private::snapshot()
         .into_iter()
-        .filter(|p| p.name.eq_ignore_ascii_case(EXE))
         .filter_map(|p| {
+            let family = private::family_of_name(&p.name)?;
             let cmd = private::command_line(p.pid)?;
-            if cmd.contains("--type=") {
+            if cmd.contains("--type=")
+                || (family == private::Family::Gecko && private::gecko_child(&cmd))
+            {
                 return None;
             }
-            let on = private::own_profile_folder(EXE, &cmd)?;
-            (on.trim_end_matches(['\\', '/']).to_ascii_lowercase() == folder)
-                .then(|| (p.pid, private::created(p.pid)))
+            let on = private::profile_folder(family, &cmd)?;
+            let key = key_of_folder(&on, &base)?;
+            Some((p.pid, private::created(p.pid), key))
         })
         .collect()
+}
+
+/// [`browser_procs`] as (pid, birth).
+fn browser_pids() -> Vec<(u32, u64)> {
+    pids_of(&browser_procs())
+}
+
+fn pids_of(procs: &[(u32, u64, String)]) -> Vec<(u32, u64)> {
+    procs.iter().map(|(p, b, _)| (*p, *b)).collect()
+}
+
+/// Whether a window of this class is a browser's own window (pure): Chromium's or Firefox's.
+fn browser_class(class: &str) -> bool {
+    class.starts_with("Chrome_WidgetWin") || class == "MozillaWindowClass"
 }
 
 /// The browser's windows on the calling thread's desktop, front to back. On the owner's
@@ -169,7 +237,7 @@ fn windows_of(pids: &[(u32, u64)], p: &private::Private) -> Vec<Win> {
         .filter(|w| {
             (!w.private || w.private_why == private::HANDED)
                 && !w.tool
-                && w.class.starts_with("Chrome_WidgetWin")
+                && browser_class(&w.class)
                 && !w.title.trim().is_empty()
                 && pids.iter().any(|(pid, _)| *pid == w.pid)
         })
@@ -199,6 +267,11 @@ pub fn running_with_port() -> bool {
     })
 }
 
+/// The profile key of clippy's browser that runs (`msedge`, `chrome`), on any desktop.
+pub fn running_browser() -> Option<String> {
+    browser_procs().into_iter().next().map(|(_, _, k)| k)
+}
+
 /// Where the browser is.
 enum Place {
     /// Not running.
@@ -209,12 +282,43 @@ enum Place {
     Owner,
     /// Running, with no window this agent or the owner can see.
     Elsewhere,
+    /// Two (or more) of clippy's browsers run (one `launch` started beside web's): web drives
+    /// neither, and says which they are.
+    Two(String),
 }
 
 fn place(p: &private::Private) -> (Place, Vec<(u32, u64)>) {
-    let pids = browser_pids();
+    place_of(p, &browser_procs())
+}
+
+/// What web answers while more than one of clippy's browsers runs (`procs`), None while one
+/// or none does: it never drives or closes one it can't tell from the other.
+fn two_browsers(procs: &[(u32, u64, String)]) -> Option<String> {
+    let mut seen: Vec<(&str, u32)> = Vec::new();
+    for (pid, _, key) in procs {
+        if !seen.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            seen.push((key, *pid));
+        }
+    }
+    (seen.len() > 1).then(|| {
+        let list = seen
+            .iter()
+            .map(|(k, pid)| format!("{} (pid {pid})", label_of_key(k)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "more than one of clippy's browsers is running: {list}. web uses one at a time: stop the other with apps action=stop app=<its pid>, or web action=close everywhere=true ends them all"
+        )
+    })
+}
+
+fn place_of(p: &private::Private, procs: &[(u32, u64, String)]) -> (Place, Vec<(u32, u64)>) {
+    let pids = pids_of(procs);
     if pids.is_empty() {
         return (Place::Nowhere, pids);
+    }
+    if let Some(why) = two_browsers(procs) {
+        return (Place::Two(why), pids);
     }
     // its developer tools' own window is never the page's
     let mut ws = windows_of(&pids, p);
@@ -277,9 +381,11 @@ fn end_browser(pids: &[(u32, u64)], p: &private::Private) -> usize {
 /// hold it (a page's button an earlier `act focus` left focused would be pressed instead).
 fn go(u: &Uia, w: &Win, url: &str) -> Result<(), String> {
     let root = u.window(w.h())?;
-    let bar = u
-        .address_bar(&root)
-        .ok_or("the browser's address bar wasn't found (web action=close, then open again)")?;
+    #[cfg(test)]
+    if NO_BAR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(NO_ADDRESS_BAR.into());
+    }
+    let bar = u.address_bar(&root).ok_or(NO_ADDRESS_BAR)?;
     u.act(&bar, "set_value", &json!({"value": url}))?;
     // on the owner's screen the focus is given without SetFocus (it would win the foreground
     // with a key press)
@@ -292,6 +398,49 @@ fn go(u: &Uia, w: &Win, url: &str) -> Result<(), String> {
         return Err(ADDRESS_BAR_FOCUS.into());
     }
     crate::hinput::press_combo(crate::hinput::key_target(w.h()), "enter")
+}
+
+/// What [`go`] answers when it finds no address bar (Vivaldi's and Arc's may be drawn as a page
+/// of their own).
+const NO_ADDRESS_BAR: &str =
+    "the browser's address bar wasn't found (web action=close, then open again)";
+
+/// Tests: [`go`] finds no address bar (the way `open` goes on without one is tried live).
+#[cfg(test)]
+static NO_BAR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: the lent window counts as the one in front (a hidden desktop gives a test's window
+/// no foreground), for `open window=`.
+#[cfg(test)]
+static FRONT_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether window `h` is the one in front (the owner's: a new tab there needs it).
+fn in_front(h: isize) -> bool {
+    #[cfg(test)]
+    if FRONT_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    win::foreground() == h
+}
+
+/// `open` in clippy's own Chromium browser `c` with no address bar found: the same program
+/// started again on the same profile folder with the address. Chromium hands that to the copy
+/// running (one profile, one process), which opens it in a new tab of its window.
+fn hand_to_running(ctx: &mut Ctx, c: &crate::browser::Choice, url: &str) -> Result<(), String> {
+    if c.kind.family != private::Family::Chromium {
+        return Err(NO_ADDRESS_BAR.into());
+    }
+    let folder = profile_of_key(&c.key);
+    let line = private::agent_browser_line(
+        &format!("\"{}\" {url}", c.path.display()),
+        &|_| folder.clone(),
+        0,
+    )
+    .ok_or(NO_ADDRESS_BAR)?;
+    // the process ends at once (its address handed over): the window that shows it is the one
+    // already there
+    let _ = crate::tools::run::launch_web(ctx, &with_test_switch(line), 2000);
+    Ok(())
 }
 
 /// What `open` answers when the address bar would not take the focus.
@@ -367,6 +516,29 @@ fn max_wait(a: &Value) -> Duration {
     Duration::from_millis(arg_i64(a, "wait_ms").unwrap_or(12_000).clamp(1000, 60_000) as u64)
 }
 
+/// How long a small page is looked at while it may still be filling itself in, how long it
+/// must stay the same to be taken as done, and how often it is looked at.
+const SMALL_PAGE_WAIT: Duration = Duration::from_millis(2100);
+const SMALL_PAGE_STILL: Duration = Duration::from_millis(1400);
+const SMALL_PAGE_LOOK: Duration = Duration::from_millis(350);
+
+/// Whether a read has seen enough of the page (pure): a part of it was asked for, it is big
+/// (40 elements or more), it has looked the same for `still`, or `waited` has run out.
+fn page_done(part: bool, nodes: usize, still: Duration, waited: Duration) -> bool {
+    part || nodes >= 40 || still >= SMALL_PAGE_STILL || waited >= SMALL_PAGE_WAIT
+}
+
+/// What a page walk found, as one number: the same page looks the same (pure).
+fn page_sig(nodes: &[PageNode]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    nodes.len().hash(&mut h);
+    for n in nodes {
+        (n.depth, n.node.ctype, &n.node.name, &n.node.value).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// The page the window shows, read: a head (title, address, tabs, what kind of wall it is),
 /// then the lines asked for with their refs.
 fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -> R {
@@ -402,20 +574,41 @@ fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -
             .page_doc(&root, win::page_rect(w.h()))
             .ok_or("the browser shows no page yet (web action=read in a moment)")?,
     };
-    // a page that fills itself in after it loads (a marketplace's listings) is looked at again,
-    // up to three times; a page that sends the browser on while it is read (a signed-out mail
-    // page to its maker's site) is gone: the page it went to is taken and read, three times too
+    // the owner's browser's own pages (settings, saved passwords) are not read
+    if p.own_page.contains(&w.pid) {
+        return Err(p.refusal(w.pid));
+    }
+    if p.granted.contains(&w.pid) && doc.value.as_deref().is_some_and(crate::gate::browser_page) {
+        return Err(crate::gate::BROWSER_PAGE.into());
+    }
+    // a page that fills itself in after it loads (a marketplace's listings) is looked at again
+    // while it is small (under 40 elements), until it has looked the same for
+    // [`SMALL_PAGE_STILL`] or [`SMALL_PAGE_WAIT`] has gone. As built it was 2.1 s on every
+    // small page, then 700 ms the same: a page whose items came 1.6 s after it loaded read as
+    // its empty frame (measured on Edge and Chrome; 1.4 s reads it). A page that sends the
+    // browser on while it is read (a signed-out mail page to its maker's site) is gone: the
+    // page it went to is taken and read, three times too
     let mut walked;
-    let (mut tries, mut gone) = (0, 0);
+    let first = Instant::now();
+    let (mut gone, mut still_since, mut seen) = (0, Instant::now(), None);
     loop {
         match u.page(part.as_ref().unwrap_or(&doc.el), &p) {
             Ok(got) => {
-                let enough = part.is_some() || got.0.len() >= 40 || tries >= 3;
+                let now = page_sig(&got.0);
+                if seen != Some(now) {
+                    still_since = Instant::now();
+                }
+                seen = Some(now);
+                let enough = page_done(
+                    part.is_some(),
+                    got.0.len(),
+                    still_since.elapsed(),
+                    first.elapsed(),
+                );
                 walked = got;
                 if enough {
                     break;
                 }
-                tries += 1;
             }
             Err(e) if part.is_none() && gone < 3 && e.contains("element is gone") => {
                 gone += 1;
@@ -425,7 +618,7 @@ fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -
             }
             Err(e) => return Err(e),
         }
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(SMALL_PAGE_LOOK);
     }
     let (nodes, cut) = walked;
     let tabs = u.browser_tabs(&root, doc.rect.t).len();
@@ -550,9 +743,101 @@ const NOT_LENT: &str = "web window= works on the owner's own browser while they 
 /// What `close` and `close_tab` answer on the owner's browser.
 use crate::grant::THEIRS;
 
+/// What [`shows_own_page`] read of each window lately: (handle, title, when, at its own page).
+static SEEN: std::sync::Mutex<Vec<(isize, String, Instant, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Forget what was read of the lent browser's windows: a key, a press or a page change may
+/// have taken one to another page without changing its title yet (`tools::call` after input,
+/// act and web).
+pub fn forget_own_pages() {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The windows of the owner's lent browser (`lent`: its processes) at one of its own pages,
+/// with their titles, for the private scan (`private::wall_own_pages`). Looked for on every
+/// desktop of the session, each from a thread on it (a window answers little to a thread
+/// elsewhere): the owner's own ("Default", where a lent browser is) for a call on a hidden
+/// desktop too. The owner's desktop that can't be looked at is a window that can't be told
+/// (handle 0).
+pub fn lent_own_page_windows(lent: &std::collections::HashSet<u32>) -> Vec<(isize, String)> {
+    let look = || {
+        private::own_page_windows(&win::browser_windows_here(), lent, &shows_own_page, &|h| {
+            win::text_of(HWND(h as *mut _))
+        })
+    };
+    let here = crate::desktop::thread_desktop().unwrap_or_default();
+    let mut at = look();
+    let mut desks = crate::desktop::existing();
+    if !desks.iter().any(|d| d.eq_ignore_ascii_case("Default")) {
+        desks.push("Default".into());
+    }
+    for d in desks.iter().filter(|d| !d.eq_ignore_ascii_case(&here)) {
+        match crate::desktop::on_desktop(d, look) {
+            Some(more) => at.extend(more),
+            None if d.eq_ignore_ascii_case("Default") => at.push((0, String::new())),
+            None => {}
+        }
+    }
+    at
+}
+
+/// Whether the lent browser's window `h` shows one of the browser's own pages now
+/// (`gate::lent_window_walls`): its page and address bar read through UI Automation without
+/// bringing the window forward, remembered for a second while its title stays the same (a call
+/// scans several times). A window with a page area whose address can't be read counts as at
+/// its own page; so does a hung one, asked nothing (every UI Automation question to it would
+/// wait seconds, on every scan).
+pub fn shows_own_page(h: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
+    thread_local! {
+        static UIA: std::cell::RefCell<Option<Uia>> = const { std::cell::RefCell::new(None) };
+    }
+    let hw = HWND(h as *mut _);
+    // SAFETY: a pure query on a window handle (a stale one answers false).
+    if unsafe { IsHungAppWindow(hw) }.as_bool() {
+        return true;
+    }
+    let title = win::text_of(hw);
+    let fresh = |(x, t, at, _): &&(isize, String, Instant, bool)| {
+        *x == h && *t == title && at.elapsed() < Duration::from_secs(1)
+    };
+    if let Some(b) = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(fresh)
+        .map(|s| s.3)
+    {
+        return b;
+    }
+    // a Chromium window's page shows in a render child; every Firefox window is drawn whole
+    let page_area = win::page_rect(hw).is_some() || win::class_of(hw) == "MozillaWindowClass";
+    let own = UIA
+        .with(|cell| {
+            let mut c = cell.borrow_mut();
+            if c.is_none() {
+                *c = Uia::new().ok();
+            }
+            let u = c.as_ref()?;
+            // SAFETY: a UIA call bounded by the timeouts set in `Uia::new`.
+            let el = unsafe { u.a.ElementFromHandle(hw) }.ok()?;
+            Some(crate::gate::lent_window_walls(
+                &u.shown_addresses(&el, hw),
+                page_area,
+            ))
+        })
+        .unwrap_or(page_area);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|(x, _, at, _)| *x != h && at.elapsed() < Duration::from_secs(5));
+    seen.push((h, title, Instant::now(), own));
+    own
+}
+
 /// The browser a call names: `window=` (the owner's own, lent: only with desktop=real, in an
-/// MCP session), else clippy's own on the hidden desktop.
-fn site_of(ctx: &Ctx, a: &Value) -> Result<Site, String> {
+/// MCP session), else clippy's own on the hidden desktop. `open` takes a lent browser at one
+/// of its own pages (a new tab of it gets the web page; nothing of that tab is read).
+fn site_of(ctx: &Ctx, a: &Value, open: bool) -> Result<Site, String> {
     let Some(want) = a.get("window") else {
         if ctx.desk.is_none() {
             return Err("web works on the hidden desktop only (no desktop argument); web window=<handle> desktop=real is the owner's own browser, once they lend it".into());
@@ -564,7 +849,11 @@ fn site_of(ctx: &Ctx, a: &Value) -> Result<Site, String> {
     if (ctx.desk.is_some() && !cfg!(test)) || crate::desktop::ghost() || ctx.ai_session {
         return Err("web window=<handle> is the owner's own browser, on their screen: add desktop=real (after window action=ask_owner)".into());
     }
-    let p = private::scan();
+    let p = if open {
+        private::scan().own_pages_lent()
+    } else {
+        private::scan()
+    };
     // a private window answers with the private refusal (and the way to ask for it)
     let w = win::resolve(want, &p)?;
     if crate::tools::run::devtools_window(w.h()) {
@@ -609,6 +898,7 @@ fn window_here(p: &private::Private) -> Result<Win, String> {
         Place::Nowhere => Err("clippy's browser isn't open: web action=open url=...".into()),
         Place::Owner => Err("clippy's browser is on the owner's screen (handed over with action=owner). When they say they are done: web action=open url=... brings it back".into()),
         Place::Elsewhere => Err(ELSEWHERE.into()),
+        Place::Two(why) => Err(why),
     }
 }
 
@@ -617,39 +907,132 @@ fn current_url(u: &Uia, w: &Win) -> Option<String> {
     u.page_doc(&root, win::page_rect(w.h()))?.value
 }
 
+/// The browser a call names (`browser=`: a name, never a path), None when it names none.
+fn asked_browser(a: &Value) -> Result<Option<crate::browser::Choice>, String> {
+    match arg_str(a, "browser") {
+        Some(b) => crate::browser::asked(b),
+        None => Ok(None),
+    }
+}
+
+/// What a running browser of clippy's is called, by its profile folder's key.
+fn label_of_key(key: &str) -> String {
+    crate::browser::by_key(key).map_or_else(|| format!("browser-{key}"), |k| k.label.to_string())
+}
+
+/// Why a call that names `want` can't use the browser running (`procs`): another browser runs.
+fn other_browser(
+    procs: &[(u32, u64, String)],
+    want: Option<&crate::browser::Choice>,
+) -> Option<String> {
+    let want = want?;
+    let running = procs.first().map(|(_, _, k)| k.as_str())?;
+    (!running.eq_ignore_ascii_case(&want.key)).then(|| {
+        format!(
+            "clippy's browser is running as {}, not {}: one runs at a time. web action=close first, then open with browser={}",
+            label_of_key(running),
+            want.label(),
+            want.kind.name
+        )
+    })
+}
+
+/// Start clippy's browser `c` on this agent's hidden desktop at `url`.
+fn start(ctx: &mut Ctx, c: &crate::browser::Choice, url: &str) -> Result<(), String> {
+    let folder = profile_of_key(&c.key);
+    let program = format!("\"{}\" {url}", c.path.display());
+    let line = match c.kind.family {
+        private::Family::Chromium => private::agent_browser_line(
+            &program,
+            &|_| folder.clone(),
+            devtools_port(crate::desktop::devtools_enabled()),
+        ),
+        private::Family::Gecko => {
+            crate::browser::prepare_gecko(std::path::Path::new(&folder))?;
+            private::gecko_browser_line(&program, &|_| folder.clone())
+        }
+    }
+    .ok_or("the browser's command line could not be made")?;
+    crate::tools::run::launch_web(ctx, &with_test_switch(line), 20_000)?;
+    Ok(())
+}
+
 fn open(ctx: &mut Ctx, a: &Value) -> R {
     let url = target(arg_str(a, "url").ok_or("give url")?)?;
+    let want = asked_browser(a)?;
     let p = private::scan();
-    let (at, pids) = place(&p);
+    let procs = browser_procs();
+    if let Some(why) = other_browser(&procs, want.as_ref()) {
+        return Err(why);
+    }
+    let (at, pids) = place_of(&p, &procs);
     let mut lead = String::new();
-    let (w, was) = match at {
+    let (w, was, started) = match at {
         Place::Here(w) => {
             let u = ctx.uia()?;
             let was = current_url(u, &w);
-            go(u, &w, &url)?;
-            (w, was)
+            match go(u, &w, &url) {
+                Err(e) if e == NO_ADDRESS_BAR => {
+                    let c = procs
+                        .first()
+                        .and_then(|(pid, _, key)| crate::browser::running(*pid, key))
+                        .ok_or(e)?;
+                    hand_to_running(ctx, &c, &url)?;
+                }
+                done => done?,
+            }
+            (w, was, false)
         }
         Place::Elsewhere => return Err(ELSEWHERE.into()),
+        Place::Two(why) => return Err(why),
         other => {
+            // the one asked for, else the one that runs (on the owner's screen, or windowless),
+            // else the owner's setting
+            let c = match (want, procs.first()) {
+                (Some(c), _) => c,
+                (None, Some((pid, _, key))) => {
+                    crate::browser::running(*pid, key).map_or_else(crate::browser::chosen, Ok)?
+                }
+                (None, None) => crate::browser::chosen()?,
+            };
             if matches!(other, Place::Owner) {
                 // the owner is done there: it closes (its cookies written) and comes back hidden
                 end_browser(&pids, &p);
                 lead = "Closed clippy's browser on the owner's screen; it is hidden again, with what they signed in to".into();
             }
-            crate::tools::run::launch(
-                ctx,
-                &json!({"command": format!("{EXE} {url}"), "wait_ms": 20_000}),
-            )?;
+            start(ctx, &c, &url)?;
             let p = private::scan();
             match place(&p).0 {
-                Place::Here(w) => (w, None),
+                Place::Here(w) => (w, None, true),
                 _ => return Err("the browser started and showed no window on the hidden desktop (apps lists what is there)".into()),
             }
         }
     };
     let u = ctx.uia()?;
-    let doc = settle(u, w.h(), was.as_deref(), max_wait(a))?;
+    let doc = if started {
+        // a browser's first start on a new profile may leave its first tab empty (Chrome for
+        // Testing: "Untitled", the address in its bar, never loaded): the address goes once more
+        // through the address bar
+        match settle(u, w.h(), None, max_wait(a).min(Duration::from_secs(6))) {
+            Err(_) => {
+                go(u, &w, &url)?;
+                settle(u, w.h(), None, max_wait(a))?
+            }
+            done => done?,
+        }
+    } else {
+        settle(u, w.h(), was.as_deref(), max_wait(a))?
+    };
     read_settled(ctx, &w, a, doc, &lead)
+}
+
+/// Why a tab of the owner's lent browser at `url` is neither read nor used: it shows one of
+/// the browser's own pages (`gate::browser_page`). Clippy's own browser may go to them.
+fn lent_page_refusal(site: Site, url: Option<&str>) -> Result<(), String> {
+    if matches!(site, Site::Lent(_)) && url.is_some_and(crate::gate::browser_page) {
+        return Err(crate::gate::BROWSER_PAGE.into());
+    }
+    Ok(())
 }
 
 /// [`read`] of a page that has settled; a page that sent the browser on while it was read (a
@@ -680,7 +1063,9 @@ fn then_read(
     let p = private::scan();
     let w = window_of(site, &p)?;
     let was = current_url(ctx.uia()?, &w);
+    lent_page_refusal(site, was.as_deref())?;
     step(ctx, &w)?;
+    forget_own_pages();
     std::thread::sleep(Duration::from_millis(350));
     // a press may open a new tab or page: the window in front of the browser's is the one read.
     // The owner's window is read only while it is still lent
@@ -708,6 +1093,7 @@ fn more(ctx: &mut Ctx, a: &Value, site: Site) -> R {
     let doc = u
         .page_doc(&root, win::page_rect(w.h()))
         .ok_or("the browser shows no page")?;
+    lent_page_refusal(site, doc.value.as_deref())?;
     let before = u.page(&doc.el, &p)?.0.len();
     u.scroll_to_end(&doc.el)?;
     // the next part arrives when it arrives: up to 5 s for the page to grow
@@ -820,8 +1206,10 @@ fn owner(ctx: &mut Ctx, a: &Value) -> R {
             .ok_or("give url (the page they should see)")?,
         (None, _) => return Err("give url (the page they should see)".into()),
     };
-    if matches!(at, Place::Elsewhere) {
-        return Err(ELSEWHERE.into());
+    match &at {
+        Place::Elsewhere => return Err(ELSEWHERE.into()),
+        Place::Two(why) => return Err(why.clone()),
+        _ => {}
     }
     if win::session_locked() {
         return Err(
@@ -836,17 +1224,27 @@ fn owner(ctx: &mut Ctx, a: &Value) -> R {
             "clippy's browser is already on the owner's screen. When they say they are done: web action=open url=... brings it back",
         ));
     }
+    // the browser that runs (its sign-ins are the ones meant), else the one asked for, else the
+    // owner's setting
+    let procs = browser_procs();
+    let asked = asked_browser(a)?;
+    if let Some(why) = other_browser(&procs, asked.as_ref()) {
+        return Err(why);
+    }
+    let running = procs
+        .first()
+        .and_then(|(pid, _, k)| crate::browser::running(*pid, k));
+    let c = match (running, asked) {
+        (Some(c), _) | (None, Some(c)) => c,
+        (None, None) => crate::browser::chosen()?,
+    };
     end_browser(&pids, &p);
-    let folder = |exe: &str| profile(exe);
-    // no DevTools port: nothing reads the page while it is the owner's, and a port would let
-    // any program on the PC drive the browser they are signing in with
-    let line = private::agent_browser_line(
-        &format!("{EXE}{} {url}", private::HANDED_SWITCH),
-        &folder,
-        0,
-    )
-    .ok_or("the browser's command line could not be made")?;
-    let line = crate::desktop::app_paths_line(&line).unwrap_or(line);
+    let folder = profile_of_key(&c.key);
+    if c.kind.family == private::Family::Gecko {
+        crate::browser::prepare_gecko(std::path::Path::new(&folder))?;
+    }
+    let line = owner_line(c.kind.family, &c.path.display().to_string(), &url, &folder)
+        .ok_or("the browser's command line could not be made")?;
     if let Some(why) = private::launch_refusal_in(&line, None) {
         return Err(format!("not started: {why}"));
     }
@@ -856,12 +1254,35 @@ fn owner(ctx: &mut Ctx, a: &Value) -> R {
     )))
 }
 
+/// The line that puts clippy's browser (`path`, on `folder`) on the owner's screen at `url`,
+/// marked as theirs ([`private::HANDED_SWITCH`]). No DevTools port: nothing reads the page while
+/// it is the owner's, and a port would let any program on the PC drive the browser they sign in
+/// with. Firefox gets the mark AFTER the address: a switch it doesn't know may take the next
+/// word as its value, and the owner would get a blank page.
+fn owner_line(family: private::Family, path: &str, url: &str, folder: &str) -> Option<String> {
+    let handed = private::HANDED_SWITCH;
+    match family {
+        private::Family::Chromium => private::agent_browser_line(
+            &format!("\"{path}\"{handed} {url}"),
+            &|_| folder.to_string(),
+            0,
+        ),
+        private::Family::Gecko => {
+            private::gecko_browser_line(&format!("\"{path}\" {url}{handed}"), &|_| {
+                folder.to_string()
+            })
+        }
+    }
+}
+
 fn close(a: &Value) -> R {
     let p = private::scan();
     let (at, pids) = place(&p);
+    let everywhere = arg_bool(a, "everywhere").unwrap_or(false);
     match at {
         Place::Nowhere => Ok(Res::text("clippy's browser isn't open")),
-        Place::Elsewhere if !arg_bool(a, "everywhere").unwrap_or(false) => Err(ELSEWHERE.into()),
+        Place::Elsewhere if !everywhere => Err(ELSEWHERE.into()),
+        Place::Two(why) if !everywhere => Err(why),
         _ => {
             end_browser(&pids, &p);
             Ok(Res::text(
@@ -872,8 +1293,9 @@ fn close(a: &Value) -> R {
 }
 
 pub fn web(ctx: &mut Ctx, a: &Value) -> R {
-    let site = site_of(ctx, a)?;
     let action = arg_str(a, "action").unwrap_or("read").to_ascii_lowercase();
+    let opens = matches!(action.as_str(), "open" | "go" | "goto" | "navigate");
+    let site = site_of(ctx, a, opens)?;
     match action.as_str() {
         "open" | "go" | "goto" | "navigate" => match site {
             Site::Own => open(ctx, a),
@@ -948,13 +1370,19 @@ fn fill(ctx: &mut Ctx, a: &Value, site: Site) -> R {
     if crate::tools::run::is_address_bar(&el) {
         return Err(crate::tools::run::ADDRESS_BAR.into());
     }
-    // a docked pane of the browser's developer tools runs what is typed in the page
-    if u.page_of(&el)
-        .as_deref()
-        .is_some_and(crate::gate::devtools_url)
-    {
+    // a docked pane of the browser's developer tools runs what is typed in the page; in the
+    // owner's browser a page that can't be told is not typed into
+    let page = match u.page_of_checked(&el) {
+        uia::PageOf::Page(p) => Some(p),
+        uia::PageOf::Unknown if site != Site::Own => {
+            return Err(crate::tools::run::PAGE_UNKNOWN.into());
+        }
+        uia::PageOf::Frame | uia::PageOf::Unknown => None,
+    };
+    if page.as_deref().is_some_and(crate::gate::devtools_url) {
         return Err(crate::gate::DEVTOOLS.into());
     }
+    lent_page_refusal(site, page.as_deref())?;
     let done = if crate::tools::run::typed_box(ctx, w.h(), &el)? {
         crate::tools::run::type_into(ctx, w.h(), &el, &value, true)?
     } else {
@@ -992,8 +1420,16 @@ fn fill(ctx: &mut Ctx, a: &Value, site: Site) -> R {
 /// foreground, keyboard or pointer).
 fn open_lent(ctx: &mut Ctx, a: &Value, site: Site) -> R {
     let url = target(arg_str(a, "url").ok_or("give url")?)?;
-    let w = window_of(site, &private::scan())?;
-    if win::foreground() != w.hwnd {
+    // a new tab here takes this window off its own page; one of the browser's other windows
+    // at its own page keeps the browser private (nothing is opened)
+    let p = private::scan();
+    if let Site::Lent(h) = site
+        && p.own_page_windows.iter().any(|(at, _)| *at != h)
+    {
+        return Err(p.own_page_refusal());
+    }
+    let w = window_of(site, &p.own_pages_lent())?;
+    if !in_front(w.hwnd) {
         return Err("opening a page there takes a new tab of that window, and that needs it in front: ask the owner to click it".into());
     }
     let u = ctx.uia()?;
@@ -1016,6 +1452,7 @@ fn open_lent(ctx: &mut Ctx, a: &Value, site: Site) -> R {
     // the new tab's address bar takes the address
     std::thread::sleep(Duration::from_millis(400));
     go(u, &w, &url)?;
+    forget_own_pages();
     let doc = settle(u, w.h(), None, max_wait(a))?;
     read(
         ctx,
@@ -1027,7 +1464,8 @@ fn open_lent(ctx: &mut Ctx, a: &Value, site: Site) -> R {
 }
 
 /// Whether a browser's button is its New tab button, by its name in the languages the questions
-/// carry (pure).
+/// carry (pure): Chromium's ("New tab", "New Tab (Ctrl+T)"), Firefox's ("Open a new tab
+/// (Ctrl+T)").
 fn new_tab_button(name: &str) -> bool {
     let n = name.trim().to_lowercase();
     let n = n.split(['(', '\u{2028}']).next().unwrap_or("").trim();
@@ -1038,8 +1476,18 @@ fn new_tab_button(name: &str) -> bool {
         "nueva pestaña",
         "nuova scheda",
         "nova guia",
+        "nova aba",
         "novo separador",
         "nieuw tabblad",
+        "open a new tab",
+        "neuen tab öffnen",
+        "ouvrir un nouvel onglet",
+        "abrir una pestaña nueva",
+        "abrir nueva pestaña",
+        "apri una nuova scheda",
+        "abrir nova aba",
+        "abrir um novo separador",
+        "een nieuw tabblad openen",
     ]
     .contains(&n)
 }
@@ -1068,6 +1516,7 @@ fn upload(ctx: &mut Ctx, a: &Value, site: Site) -> R {
     }
     // a file of the owner's leaves the PC: their yes first, before anything is pressed
     let url = current_url(ctx.uia()?, &w).unwrap_or_default();
+    lent_page_refusal(site, Some(&url))?;
     let ups: Vec<crate::gate::Upload> = files.iter().map(|(_, u)| u.clone()).collect();
     crate::gate::owner_uploads(&ups, crate::gate::host_of(&url).as_deref())?;
     let names = ups
@@ -1465,6 +1914,189 @@ mod tests {
             !f.contains("user data"),
             "never a browser's own folder: {f}"
         );
+        assert_eq!(
+            profile("msedge.exe"),
+            profile_of_key("msedge"),
+            "Edge's folder is the one it always had"
+        );
+    }
+
+    /// R4: what was read of the lent browser's windows is forgotten after every input, act and
+    /// web call (a key or a press may take a window to the browser's settings before its title
+    /// changes). (What another call keeps isn't tried: a test running alongside forgets all.)
+    #[test]
+    fn a_key_a_press_or_a_page_change_forgets_what_the_lent_windows_showed() {
+        // (a live test may remember windows of its own meanwhile: only this one is looked at)
+        let kept = || {
+            SEEN.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|s| s.0 == 0x7A7A)
+        };
+        let remember = || {
+            SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((
+                0x7A7A,
+                "Shop".into(),
+                Instant::now(),
+                false,
+            ))
+        };
+        let mut ctx = crate::tools::Ctx::new(false);
+        for tool in ["act", "input", "web"] {
+            remember();
+            assert!(kept());
+            // (no action: each answers "give action" and does nothing)
+            let _ = crate::tools::call_here(&mut ctx, tool, json!({}));
+            assert!(!kept(), "{tool}");
+            SEEN.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|s| s.0 != 0x7A7A);
+        }
+    }
+
+    /// F7: a small page is taken once it has looked the same for 1.4 s (as built 700 ms: a
+    /// listing page whose items came 1.6 s after it loaded read as its empty frame), at 2.1 s
+    /// at the latest; a big page or a part at once.
+    #[test]
+    fn a_small_page_is_read_once_it_has_stood_still_long_enough() {
+        let ms = Duration::from_millis;
+        assert!(!page_done(false, 12, ms(700), ms(700)), "the empty frame");
+        assert!(!page_done(false, 12, ms(1050), ms(1200)));
+        assert!(page_done(false, 12, ms(1400), ms(1400)));
+        assert!(page_done(false, 12, ms(0), ms(2100)), "it keeps changing");
+        assert!(page_done(false, 40, ms(0), ms(0)), "a big page");
+        assert!(page_done(true, 1, ms(0), ms(0)), "a part of it");
+    }
+
+    /// F8: two of clippy's browsers running (web's Edge and a Chrome `launch` started) are
+    /// named with their pids, and web drives neither; one browser's processes are one.
+    #[test]
+    fn two_of_clippys_browsers_are_said_and_neither_is_driven() {
+        let one = [(10, 1, "msedge".to_string()), (11, 1, "MSEDGE".to_string())];
+        assert_eq!(two_browsers(&one), None);
+        assert_eq!(two_browsers(&[]), None);
+        let two = [
+            (10, 1, "msedge".to_string()),
+            (20, 1, "chrome".to_string()),
+            (21, 1, "chrome".to_string()),
+        ];
+        let why = two_browsers(&two).unwrap();
+        assert!(
+            why.contains("Microsoft Edge (pid 10)")
+                && why.contains("Google Chrome (pid 20)")
+                && why.contains("everywhere=true"),
+            "{why}"
+        );
+        let p = private::Private::default();
+        assert!(matches!(place_of(&p, &two).0, Place::Two(_)));
+    }
+
+    /// F5: the owner's browser line has its mark; Firefox's after the address (a switch it
+    /// doesn't know may take the next word for its value, and the owner got a blank page).
+    #[test]
+    fn the_owners_browser_line_keeps_the_address_whole() {
+        let f = r"C:\s\browser-x";
+        let url = "https://shop.example/a";
+        let g = owner_line(
+            private::Family::Gecko,
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            url,
+            f,
+        )
+        .unwrap();
+        assert!(
+            g.ends_with(&format!(" {url}{}", private::HANDED_SWITCH)),
+            "{g}"
+        );
+        assert!(
+            g.contains(r#"-profile "C:\s\browser-x" -no-remote -new-instance"#),
+            "{g}"
+        );
+        assert_eq!(
+            private::profile_folder(private::Family::Gecko, &g).as_deref(),
+            Some(f)
+        );
+        let c = owner_line(
+            private::Family::Chromium,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            url,
+            f,
+        )
+        .unwrap();
+        assert!(
+            c.contains(private::HANDED_SWITCH) && c.ends_with(url),
+            "{c}"
+        );
+        assert!(!c.contains("remote-debugging"), "{c}");
+    }
+
+    /// Clippy's browser is found whichever browser it is: by its profile folder under the
+    /// settings folder (any `browser-<key>`), its windows by either family's class; a call that
+    /// names another browser while one runs is told to close it first.
+    #[test]
+    fn clippys_browser_is_known_by_its_folder_whichever_browser_it_is() {
+        let base = std::path::Path::new(r"C:\Users\x\AppData\Local\Clippy");
+        let k = |f: &str| key_of_folder(f, base);
+        assert_eq!(
+            k(r"C:\Users\x\AppData\Local\Clippy\browser-msedge").as_deref(),
+            Some("msedge")
+        );
+        assert_eq!(
+            k(r"c:\users\x\appdata\local\clippy\Browser-Chrome\").as_deref(),
+            Some("chrome")
+        );
+        assert_eq!(
+            k(r"C:\Users\x\AppData\Local\Clippy\browser-chromium-1a2b3c4d").as_deref(),
+            Some("chromium-1a2b3c4d")
+        );
+        assert_eq!(
+            k(r"C:\Users\x\AppData\Local\Clippy\browser-firefox").as_deref(),
+            Some("firefox")
+        );
+        for f in [
+            r"C:\Users\x\AppData\Local\Clippy\browser-",
+            r"C:\Users\x\AppData\Local\Clippy\other",
+            r"C:\Users\x\AppData\Local\Clippy\browser-msedge\Default",
+            r"C:\Users\x\AppData\Local\Google\Chrome\User Data",
+            r"C:\Temp\browser-msedge",
+        ] {
+            assert_eq!(k(f), None, "{f}");
+        }
+        assert!(browser_class("Chrome_WidgetWin_1") && browser_class("MozillaWindowClass"));
+        assert!(!browser_class("Notepad") && !browser_class("MozillaDialogClass"));
+        let chrome = crate::browser::Choice {
+            kind: crate::browser::by_name("chrome").unwrap(),
+            path: r"C:\c\chrome.exe".into(),
+            key: "chrome".into(),
+        };
+        let edge_runs = vec![(1, 1, "msedge".to_string())];
+        let why = other_browser(&edge_runs, Some(&chrome)).unwrap();
+        assert!(
+            why.contains("Microsoft Edge") && why.contains("web action=close"),
+            "{why}"
+        );
+        assert!(other_browser(&edge_runs, None).is_none());
+        assert!(other_browser(&[(1, 1, "chrome".into())], Some(&chrome)).is_none());
+        assert!(other_browser(&[], Some(&chrome)).is_none());
+        // a copy by its path is another browser than the installed one
+        assert!(other_browser(&[(1, 1, "chrome-1a2b3c4d".into())], Some(&chrome)).is_some());
+    }
+
+    /// The New tab button is known in Chromium's and Firefox's words.
+    #[test]
+    fn the_new_tab_button_is_known_in_either_family() {
+        for n in [
+            "New tab",
+            "New Tab (Ctrl+T)",
+            "Open a new tab (Ctrl+T)",
+            "Neuen Tab öffnen (Strg+T)",
+            "Nova guia",
+        ] {
+            assert!(new_tab_button(n), "{n}");
+        }
+        for n in ["Close tab", "New window", "Tab search", "Open a new window"] {
+            assert!(!new_tab_button(n), "{n}");
+        }
     }
 
     /// An upload names full paths to files that are there, in one folder: anything else is
@@ -1525,6 +2157,22 @@ mod live {
     use crate::tools::{self, Ctx};
 
     const D: &str = "clippy-web-live";
+
+    /// Window `w` goes to `url` and its page settles. A browser's own pages (settings above
+    /// all) can take longer than 6 s to settle while the whole suite runs beside them: a
+    /// second go and 12 s each, as the test is about what is shown there, not how fast.
+    fn go_settled(u: &Uia, w: &Win, url: &str) -> Result<(), String> {
+        let mut last = String::new();
+        for _ in 0..2 {
+            match super::go(u, w, url)
+                .and_then(|_| settle(u, w.h(), None, Duration::from_secs(12)).map(|_| ()))
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
 
     /// A post box and a chat box (Enter there sends) that log what they hear, a plain box and a
     /// text area, two file pickers (one behind a button), a Post button and a Posts tab.
@@ -1620,10 +2268,7 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
                 .clear();
             crate::desktop::on_desktop(D, || end_browser(&browser_pids(), &private::scan()));
             let _ = std::fs::remove_dir_all(&self.0);
-            let profile = std::path::PathBuf::from(profile(EXE));
-            if let Some(run) = profile.parent() {
-                let _ = std::fs::remove_dir_all(run);
-            }
+            let _ = std::fs::remove_dir_all(profile_base());
         }
     }
 
@@ -1646,7 +2291,11 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         std::fs::write(&page, PAGE).unwrap();
         let url = format!("file:///{}", page.display().to_string().replace('\\', "/"));
         let mut ctx = Ctx::new(false);
-        let t = ok(&mut ctx, json!({"action": "open", "url": url}));
+        // Edge, whatever the owner's setting names (the stand-in's own page below is Edge's)
+        let t = ok(
+            &mut ctx,
+            json!({"action": "open", "url": url, "browser": "edge"}),
+        );
         assert!(t.contains("Compose"), "{t}");
         let ed = ref_on(&t, "Post text");
         let ed2 = ref_on(&t, "Second box");
@@ -1820,6 +2469,42 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
             json!({"action": "fill", "window": win, "ref": ed, "value": "from the lent window"}),
         );
         assert_eq!(t, "typed 20 characters");
+        // B4: a tab of the lent browser at one of the browser's own pages (here its version
+        // page, gone to by the test, not a tool) is neither read, nor pictured, nor used
+        let gone_to = crate::desktop::on_desktop(D, || -> Result<(), String> {
+            let u = Uia::new()?;
+            let w = window_here(&private::scan())?;
+            go_settled(&u, &w, "edge://version")
+        })
+        .unwrap();
+        gone_to.expect("the lent browser at its own page");
+        for (tool, a) in [
+            ("web", json!({"action": "read", "window": win})),
+            ("web", json!({"action": "more", "window": win})),
+            ("web", json!({"action": "back", "window": win})),
+            ("ui_tree", json!({"window": win})),
+            ("find_elements", json!({"window": win, "type": "Document"})),
+            ("screenshot", json!({"window": win})),
+        ] {
+            let mut a = a;
+            a["desktop"] = json!(D);
+            let r = tools::call(&mut ctx, tool, a.clone());
+            let t = tools::text_of(&r);
+            assert!(
+                r.error && t.contains("own pages") && t.contains(&win),
+                "{tool} {a}: {t}"
+            );
+        }
+        // clippy's own browser (not lent) reads its own pages as before
+        owners()[0].2 = false;
+        owners().clear();
+        let t = ok(&mut ctx, json!({"action": "read"}));
+        assert!(t.contains("edge://version"), "own: {t}");
+        let t = ok(&mut ctx, json!({"action": "back"}));
+        assert!(t.contains("Compose"), "back: {t}");
+        owners().push((bpid, tree.clone(), true));
+        let t = ok(&mut ctx, json!({"action": "read", "window": win}));
+        let ed = ref_on(&t, "Post text");
         // W1: the lent window is never closed, moved or brought forward, its process never
         // ended, and no key that closes it or a tab of it reaches it
         for (tool, a) in [
@@ -1871,6 +2556,293 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         probe_background_keys(&mut ctx, hwnd, &ed, &chat);
         let t = ok(&mut ctx, json!({"action": "close"}));
         assert!(t.contains("closed"), "{t}");
+    }
+
+    /// Chrome as clippy's browser (`browser=chrome`), then lent as the owner's: read, fill,
+    /// click, back, reload and tabs work in it as in Edge; its closing and DevTools keys and
+    /// its tab's Close are refused; its own pages (chrome://) are neither read nor pictured.
+    #[test]
+    fn chrome_is_driven_own_and_lent_as_edge_is() {
+        if !crate::live_test::live_desktop("web chrome live") {
+            return;
+        }
+        let Ok(chrome) = crate::browser::parse("chrome") else {
+            eprintln!("web chrome live: skipped (Chrome is not installed)");
+            return;
+        };
+        let _one = crate::live_test::serial();
+        crate::util::process_setup();
+        let pid = std::process::id();
+        let _desk = crate::desktop::Desk::create(D).expect("the test's desktop");
+        let dir = std::env::temp_dir().join(format!("clippy-web-chrome-{pid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _tidy = Tidy(dir.clone());
+        let file = |name: &str| {
+            format!(
+                "file:///{}",
+                dir.join(name).display().to_string().replace('\\', "/")
+            )
+        };
+        std::fs::write(
+            dir.join("one.html"),
+            "<!doctype html><title>One</title><h1>Page one</h1><input aria-label=\"Name\"><a href=\"two.html\">To two</a>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("two.html"),
+            "<!doctype html><title>Two</title><h1>Page two</h1>",
+        )
+        .unwrap();
+        let mut ctx = Ctx::new(false);
+        let t = ok(
+            &mut ctx,
+            json!({"action": "open", "url": file("one.html"), "browser": "chrome"}),
+        );
+        assert!(t.contains("Page one"), "{t}");
+        // one browser at a time
+        let (t, e) = go(
+            &mut ctx,
+            json!({"action": "open", "url": file("two.html"), "browser": "edge"}),
+        );
+        assert!(e && t.contains("web action=close first"), "{t}");
+        // F9: a path is the owner's to choose, never a call's
+        let (t, e) = go(
+            &mut ctx,
+            json!({"action": "open", "url": file("two.html"), "browser": chrome.path.display().to_string()}),
+        );
+        assert!(e && t.contains("owner's choice"), "{t}");
+        // F10: no address bar found: the address goes to the running browser, as a new tab
+        NO_BAR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (t, e) = go(&mut ctx, json!({"action": "open", "url": file("two.html")}));
+        NO_BAR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!e && t.contains("Page two"), "handed over: {t}");
+        let t = ok(&mut ctx, json!({"action": "tabs"}));
+        assert!(t.starts_with("2 tab(s)"), "a new tab: {t}");
+        let t = ok(&mut ctx, json!({"action": "close_tab"}));
+        assert!(t.contains("Page one"), "{t}");
+        let (hwnd, bpid) = crate::desktop::on_desktop(D, || {
+            let w = window_here(&private::scan()).expect("Chrome's window");
+            (w.hwnd, w.pid)
+        })
+        .unwrap();
+        let exe = private::image_path(bpid)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            exe == chrome.path.to_string_lossy().to_ascii_lowercase(),
+            "{exe} is not {}",
+            chrome.path.display()
+        );
+        // lent: the owner's own browser (a test's stand-in for their profile)
+        let tree = browser_tree(bpid);
+        let owners = || {
+            crate::private::TEST_OWNERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        owners().push((bpid, tree.clone(), true));
+        let win = crate::util::hwnd_hex(hwnd);
+        let t = ok(&mut ctx, json!({"action": "read", "window": win}));
+        assert!(t.contains("Page one"), "lent: {t}");
+        let t = ok(
+            &mut ctx,
+            json!({"action": "fill", "window": win, "ref": ref_on(&t, "Name"), "value": "x"}),
+        );
+        assert!(!t.is_empty(), "{t}");
+        let t = ok(&mut ctx, json!({"action": "read", "window": win}));
+        let t = ok(
+            &mut ctx,
+            json!({"action": "click", "window": win, "ref": ref_on(&t, "To two")}),
+        );
+        assert!(t.contains("Page two"), "click: {t}");
+        let t = ok(&mut ctx, json!({"action": "back", "window": win}));
+        assert!(t.contains("Page one"), "back: {t}");
+        let t = ok(&mut ctx, json!({"action": "reload", "window": win}));
+        assert!(t.contains("Page one"), "reload: {t}");
+        let t = ok(&mut ctx, json!({"action": "tabs", "window": win}));
+        assert!(t.starts_with("1 tab(s)"), "tabs: {t}");
+        let (t, e) = go(&mut ctx, json!({"action": "close_tab", "window": win}));
+        assert!(e && t.contains("never closes"), "{t}");
+        for (keys, want) in [
+            ("ctrl+w", crate::grant::THEIRS),
+            ("ctrl+shift+q", crate::grant::THEIRS),
+            ("Alt+F4", crate::grant::THEIRS),
+            ("f12", crate::gate::DEVTOOLS),
+            ("ctrl+shift+i", crate::gate::DEVTOOLS),
+        ] {
+            let a = json!({"window": win, "action": "keys", "keys": [keys], "desktop": D});
+            let r = tools::call(&mut ctx, "input", a);
+            let t = tools::text_of(&r);
+            assert!(r.error && t == want, "{keys}: {t}");
+        }
+        // R6: a wait for text in the lent window, which goes to one of the browser's own pages
+        // while it waits, says why it stopped (as built: "didn't appear" at its timeout)
+        let waiter = std::thread::spawn({
+            let win = win.clone();
+            move || {
+                let mut c = Ctx::new(false);
+                let a = json!({"text": "Nothing like this", "in": win, "timeout_ms": 9000, "desktop": D});
+                let t0 = Instant::now();
+                let r = tools::call(&mut c, "wait_for", a);
+                (r.error, tools::text_of(&r), t0.elapsed())
+            }
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        // its own page, gone to by the test (not a tool)
+        let gone_to = crate::desktop::on_desktop(D, || -> Result<(), String> {
+            let u = Uia::new()?;
+            let w = window_here(&private::scan())?;
+            go_settled(&u, &w, "chrome://version")
+        })
+        .unwrap();
+        gone_to.expect("Chrome at its own page");
+        let (e, t, took) = waiter.join().unwrap();
+        assert!(
+            e && t.contains("own pages") && took < Duration::from_secs(8),
+            "R6 ({took:?}): {t}"
+        );
+        // F2: private everywhere while it is there (one place decides: the private scan)
+        for (tool, a) in [
+            ("web", json!({"action": "read", "window": win})),
+            ("ui_tree", json!({"window": win})),
+            ("screenshot", json!({"window": win})),
+            ("ocr", json!({"window": win})),
+            ("find_elements", json!({"window": win, "type": "Document"})),
+            (
+                "wait_for",
+                json!({"element": "Version", "in": win, "timeout_ms": 1000}),
+            ),
+            (
+                "wait_for",
+                json!({"text": "Version", "in": win, "timeout_ms": 1000}),
+            ),
+        ] {
+            let mut a = a;
+            a["desktop"] = json!(D);
+            let r = tools::call(&mut ctx, tool, a.clone());
+            let t = tools::text_of(&r);
+            // R2: the refusal names the window that is there
+            assert!(
+                r.error && t.contains("own pages") && t.contains(&win),
+                "{tool} {a}: {t}"
+            );
+        }
+        // R3: walled for a call from any desktop (here: the test's own thread, not on the
+        // browser's desktop)
+        assert_ne!(crate::desktop::thread_desktop().as_deref(), Some(D));
+        let p = private::scan();
+        assert!(
+            p.has(bpid) && p.own_page.contains(&bpid) && !p.granted.contains(&bpid),
+            "walled in the scan"
+        );
+        // `open` still takes it (a new tab, needing the window in front: not here)
+        let (t, e) = go(
+            &mut ctx,
+            json!({"action": "open", "window": win, "url": file("one.html")}),
+        );
+        assert!(e && t.contains("in front"), "open: {t}");
+        owners().clear();
+        // clippy's own Chrome goes on reading its own pages
+        let t = ok(&mut ctx, json!({"action": "read"}));
+        assert!(t.contains("chrome://version"), "own: {t}");
+        // R2: a second window on the new-tab page leaves the browser lent; at the browser's
+        // settings it keeps the whole browser private, and the refusal names that window
+        let back = crate::desktop::on_desktop(D, || -> Result<(), String> {
+            let u = Uia::new()?;
+            let w = window_here(&private::scan())?;
+            go_settled(&u, &w, &file("one.html"))
+        })
+        .unwrap();
+        back.expect("Chrome back at a web page");
+        // a second window, handed to the running Chrome by the same program on its desktop
+        let r = tools::call(
+            &mut ctx,
+            "launch",
+            json!({"command": format!("\"{}\" --new-window chrome://newtab", chrome.path.display()), "desktop": D}),
+        );
+        let launched = tools::text_of(&r);
+        let t0 = Instant::now();
+        let second = loop {
+            let tree = browser_tree(bpid);
+            let seen = crate::desktop::on_desktop(D, || {
+                win::browser_windows_here()
+                    .into_iter()
+                    .map(|(h, pid)| {
+                        let hw = HWND(h as *mut _);
+                        (h, pid, win::page_rect(hw).is_some(), win::text_of(hw))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+            if let Some((h, ..)) = seen
+                .iter()
+                .find(|(h, pid, page, _)| *h != hwnd && tree.contains(pid) && *page)
+            {
+                break *h;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(8),
+                "no second window: launch said {launched}; windows {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let second_hex = crate::util::hwnd_hex(second);
+        let at_newtab = crate::desktop::on_desktop(D, || -> Result<String, String> {
+            let u = Uia::new()?;
+            let w = win::resolve(&json!(second_hex), &private::Private::default())?;
+            settle(&u, w.h(), None, Duration::from_secs(6)).map(|d| d.value.unwrap_or_default())
+        })
+        .unwrap()
+        .expect("the second window's page");
+        assert!(crate::gate::start_page(&at_newtab), "{at_newtab}");
+        owners().push((bpid, browser_tree(bpid), true));
+        let t = ok(&mut ctx, json!({"action": "read", "window": win}));
+        assert!(
+            t.contains("Page one"),
+            "a window on New Tab: still lent: {t}"
+        );
+        FRONT_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (t, e) = go(
+            &mut ctx,
+            json!({"action": "open", "window": win, "url": file("two.html")}),
+        );
+        FRONT_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!e && t.contains("Page two"), "open beside New Tab: {t}");
+        let gone_to = crate::desktop::on_desktop(D, || -> Result<(), String> {
+            let u = Uia::new()?;
+            let w = win::resolve(&json!(second_hex), &private::Private::default())?;
+            go_settled(&u, &w, "chrome://settings")
+        })
+        .unwrap();
+        gone_to.expect("the second window at the settings");
+        for a in [
+            json!({"action": "read", "window": win}),
+            json!({"action": "open", "window": win, "url": file("one.html")}),
+        ] {
+            let (t, e) = go(&mut ctx, a.clone());
+            assert!(
+                e && t.contains("own pages") && t.contains(&second_hex) && !t.contains(&win),
+                "{a}: {t}"
+            );
+        }
+        owners().clear();
+        // F8: a second of clippy's browsers (one `launch` started): named, neither driven
+        let r = tools::call(
+            &mut ctx,
+            "launch",
+            json!({"command": format!("msedge.exe {}", file("two.html")), "desktop": D}),
+        );
+        assert!(!r.error, "{}", tools::text_of(&r));
+        for action in ["read", "close"] {
+            let (t, e) = go(&mut ctx, json!({"action": action}));
+            assert!(
+                e && t.contains("more than one of clippy's browsers"),
+                "{action}: {t}"
+            );
+        }
+        let t = ok(&mut ctx, json!({"action": "close", "everywhere": true}));
+        assert!(t.contains("closed"), "{t}");
+        assert!(browser_procs().is_empty(), "both ended");
     }
 
     /// The browser's file dialogs opened since `before`, waited for (5 s), front first.

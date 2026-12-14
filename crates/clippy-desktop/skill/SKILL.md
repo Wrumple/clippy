@@ -24,7 +24,7 @@ Values that parse as JSON keep their type (`depth=3`, `region=[0,0,800,600]`); a
 
 Stop what you start when the task is done: `apps action=stop app=<pid>`. Each agent has a hidden desktop of its own; name the app by its pid all the same, since a name can match more than one app (and the ghost apps, on the owner's desktop, are every agent's).
 
-`launch` refuses: password managers, apps listed as private, a browser on the owner's own profile, and a line that hands a file, folder or address to the owner's own programs (`explorer <file>`, `start <document>`, a bare URL). Name a Chromium browser plainly (`launch command="msedge.exe https://example.com"`): it gets a profile folder of clippy's own. A Chromium window on the hidden desktop is pictured by the browser itself; `launch` says when it can only give a still.
+`launch` refuses: password managers, apps listed as private, a browser on the owner's own profile, and a line that hands a file, folder or address to the owner's own programs (`explorer <file>`, `start <document>`, a bare URL). Name a browser plainly (`launch command="msedge.exe https://example.com"`, `chrome.exe`, `firefox.exe`): it gets a profile folder of clippy's own. A Chromium window on the hidden desktop is pictured by the browser itself; `launch` says when it can only give a still.
 
 ## The ladder
 
@@ -40,7 +40,7 @@ Climb only as far as the task needs. Each rung is cheaper and more exact than th
 
 ## Web pages and shopping: `web`
 
-`web` is clippy's own browser read as TEXT. Use it for any site; `ui_tree` of a shop page costs ten times the tokens.
+`web` is clippy's own browser read as TEXT. Use it for any site; `ui_tree` of a shop page costs ten times the tokens. It works in any browser on the PC (Edge, Chrome, Brave, Vivaldi, Opera, Firefox and their kin): the owner's `clippy browser` setting picks it (auto: the PC's default Chromium browser; Firefox only when named), and `web action=open url=... browser=chrome` (a name, never a path) starts that one when none runs. Firefox's picture is its window's own. While the owner's lent browser shows one of its own pages (settings, passwords), every tool treats it as private; `web action=open window=...` still opens a new tab.
 
 - `web action=open url=...` goes there and reads: `## heading`, `[link](e12)`, `[button: Add to Cart](e13)`, `[edit: Search](e14)`. A read says where it stopped: `web action=read from=41`. `click ref=e13`, `fill ref=e14 value="..." submit=true`, `more`, `back`, `tabs`, `close`.
 - A browser's address bar is not typed into: go to a page with `web action=open url=...`.

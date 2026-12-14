@@ -571,13 +571,21 @@ fn profile_args(family: Family, cmd: &str) -> Vec<Option<String>> {
         };
         let after = &cmd[from..];
         if gecko {
-            // `-profile <folder>`; `--profile-directory` and the like are other switches
+            // `-profile <folder>`, or `--profile=<folder>` (Firefox splits a `--name=value`
+            // word in two); `--profile-directory` and the like are other switches
             match after.chars().next() {
-                Some(c) if c.is_whitespace() => {}
+                Some(c) if c.is_whitespace() => {
+                    let v = value_at(cmd, from + (after.len() - after.trim_start().len()), None);
+                    out.push((!v.is_empty()).then_some(v));
+                }
+                Some('=') if dashes == 2 => {
+                    let v = value_at(cmd, from + 1, open);
+                    out.push((!v.trim().is_empty()).then(|| v.trim().to_string()));
+                }
+                // the switch alone, last on the line: no folder
+                None => out.push(None),
                 _ => continue,
             }
-            let v = value_at(cmd, from + (after.len() - after.trim_start().len()), None);
-            out.push((!v.is_empty()).then_some(v));
         } else {
             match after.chars().next() {
                 Some('=') => {
@@ -1473,7 +1481,8 @@ fn launch_refusal_one(cmd: &str, cwd: Option<&str>, owner_screen: bool) -> Optio
     for exe in &exes {
         if browser_on_owner_profile(exe, cmd) {
             return Some(format!(
-                "{exe} on the owner's own profile (it holds their logins): start it with --user-data-dir=<the full path of a folder of its own> (with the = sign)"
+                "{exe} on the owner's own profile (it holds their logins): {}",
+                own_folder_how(family_of_name(exe), exe)
             ));
         }
     }
@@ -1487,7 +1496,29 @@ fn launch_refusal_one(cmd: &str, cwd: Option<&str>, owner_screen: bool) -> Optio
             && on_owner_profile(f, cmd)
         {
             return Some(format!(
-                "{name} is a browser, and on the owner's own profile (it holds their logins): name the browser plainly (msedge.exe <page>) or start it with --user-data-dir=<the full path of a folder of its own>"
+                "{name} is a browser, and on the owner's own profile (it holds their logins): {}",
+                own_folder_how(Some(f), &name)
+            ));
+        }
+    }
+    // Firefox and its kin: one profile named (Firefox takes the first, a reader the last: two
+    // would let a line say one folder and start on another), and a start of its own
+    if let Some(exe) = exes
+        .iter()
+        .find(|e| is_gecko(e))
+        .cloned()
+        .or_else(|| (line_family(cmd) == Some(Family::Gecko)).then(|| "firefox.exe".into()))
+    {
+        if gecko_profiles(cmd) > 1 {
+            return Some(format!(
+                "{exe} with more than one profile named (-profile, -P): name one. {}",
+                own_folder_how(Some(Family::Gecko), &exe)
+            ));
+        }
+        if !gecko_new_instance(cmd) {
+            return Some(format!(
+                "{exe} without -new-instance: the start may be handed to a copy already running (the owner's, on their profile and their screen). {}",
+                own_folder_how(Some(Family::Gecko), &exe)
             ));
         }
     }
@@ -1497,6 +1528,18 @@ fn launch_refusal_one(cmd: &str, cwd: Option<&str>, owner_screen: bool) -> Optio
         ));
     }
     None
+}
+
+/// How a browser of `family` is started on a folder of its own, for a refusal (pure).
+fn own_folder_how(family: Option<Family>, exe: &str) -> String {
+    match family {
+        Some(Family::Gecko) => format!(
+            "name the browser plainly ({exe} <page>: launch gives it a profile of clippy's own) or start it with -profile \"<the full path of a folder of its own>\" -new-instance"
+        ),
+        _ => format!(
+            "name the browser plainly ({exe} <page>: launch gives it a profile of clippy's own) or start it with --user-data-dir=<the full path of a folder of its own> (with the = sign)"
+        ),
+    }
 }
 
 /// The existing program files a command line names: its program, and every word (quoted runs
@@ -1552,6 +1595,19 @@ const HARMLESS_SWITCHES: &[&str] = &[
     "incognito",
     "inprivate",
 ];
+
+/// [`HARMLESS_SWITCHES`] of a Firefox-family browser: a new window or tab, a private window,
+/// the window's size.
+const GECKO_HARMLESS_SWITCHES: &[&str] =
+    &["new-window", "new-tab", "private-window", "width", "height"];
+
+/// The switches an agent may add to clippy's own browser of `family`.
+fn harmless(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Chromium => HARMLESS_SWITCHES,
+        Family::Gecko => GECKO_HARMLESS_SWITCHES,
+    }
+}
 
 /// A word Chromium reads as a switch: `-x`, `--x` or (on Windows) `/x`; its name lower case.
 /// A web address (`https://`, `file:///`) is no switch.
@@ -1632,9 +1688,9 @@ fn clippy_profile(folder: &str) -> bool {
         .is_some_and(|r| r.starts_with("browser-"))
 }
 
-/// Why a Chromium line on clippy's own profile folder may not start: it wasn't made by clippy
+/// Why a browser line on clippy's own profile folder may not start: it wasn't made by clippy
 /// (an agent naming the folder itself can add any switch), or the agent's part of it carries a
-/// switch that isn't [`HARMLESS_SWITCHES`]. None for any other line.
+/// switch that isn't [`harmless`] for its family. None for any other line.
 fn clippy_profile_refusal(cmd: &str) -> Option<String> {
     let (prog, _) = crate::desktop::split_program(cmd);
     let exe = prog
@@ -1647,12 +1703,9 @@ fn clippy_profile_refusal(cmd: &str) -> Option<String> {
     } else {
         format!("{exe}.exe")
     };
-    let chromium = family_of_name(&exe) == Some(Family::Chromium)
-        || family_of_file(&long_path(prog.trim_matches('"'))) == Some(Family::Chromium);
-    if !chromium {
-        return None;
-    }
-    let folder = chromium_profile_folder(cmd)?;
+    let family =
+        family_of_name(&exe).or_else(|| family_of_file(&long_path(prog.trim_matches('"'))))?;
+    let folder = profile_folder(family, cmd)?;
     // a built line as it was made, or with its program found by App Paths (the full path of the
     // same program, the rest as built)
     let (_, rest) = crate::desktop::split_program(cmd);
@@ -1678,9 +1731,10 @@ fn clippy_profile_refusal(cmd: &str) -> Option<String> {
             .find(|(line, _)| same(line))
             .map(|(_, r)| r.clone())
     };
+    let dash = if family == Family::Gecko { "-" } else { "--" };
     match agents {
-        Some(part) => bad_switch(&part).map(|s| {
-            format!("--{s} on clippy's own browser (it holds the sites the owner signed in to). Allowed after the page: {}", HARMLESS_SWITCHES.join(", "))
+        Some(part) => bad_switch(&part, family).map(|s| {
+            format!("{dash}{s} on clippy's own browser (it holds the sites the owner signed in to). Allowed after the page: {}", harmless(family).join(", "))
         }),
         None if clippy_profile(&folder) => Some(format!(
             "{exe} on clippy's own browser profile, named by hand (it holds the sites the owner signed in to): name the browser plainly ({exe} <page>), and clippy gives it that profile"
@@ -1689,12 +1743,12 @@ fn clippy_profile_refusal(cmd: &str) -> Option<String> {
     }
 }
 
-/// The first switch in an agent's part of a line that isn't one of [`HARMLESS_SWITCHES`].
-fn bad_switch(part: &str) -> Option<String> {
+/// The first switch in an agent's part of a line that isn't [`harmless`] for `family`.
+fn bad_switch(part: &str, family: Family) -> Option<String> {
     let handed = HANDED_SWITCH.trim().trim_start_matches('-');
     switches_of(part)
         .into_iter()
-        .find(|s| s != handed && !HARMLESS_SWITCHES.contains(&s.as_str()))
+        .find(|s| s != handed && !harmless(family).contains(&s.as_str()))
 }
 
 /// A Chromium browser started with nothing said about its profile (`msedge.exe <url>`): the
@@ -1749,16 +1803,61 @@ pub fn agent_browser_line(cmd: &str, folder: &dyn Fn(&str) -> String, port: u16)
         format!(" --remote-debugging-port={port}")
     };
     let line = format!(
-        "{program} \"--user-data-dir={}\" --no-first-run --disable-sync --disable-background-mode --disable-backgrounding-occluded-windows{port} --disable-features={features}{rest}",
+        "{program} \"--user-data-dir={}\" --no-first-run --no-default-browser-check --disable-sync --disable-background-mode --disable-backgrounding-occluded-windows{port} --disable-features={features}{rest}",
         folder(&exe)
     );
+    remember_built(&line, rest);
+    Some(line)
+}
+
+/// A line [`agent_browser_line`] or [`gecko_browser_line`] made, and the agent's part of it.
+fn remember_built(line: &str, rest: &str) {
     let mut b = built()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if b.len() >= 64 {
         b.remove(0);
     }
-    b.push((line.clone(), rest.to_string()));
+    b.push((line.to_string(), rest.to_string()));
+}
+
+/// The analogue of [`agent_browser_line`] for Firefox and its kin (`firefox.exe <url>`): the
+/// line with a folder of its own (`folder(exe)`, clippy's: given for the tests), `-no-remote
+/// -new-instance` (a start is never handed to a Firefox already running, which may be the
+/// owner's, on their profile and their screen), then what the agent gave. None when the line is
+/// not such a start, already names a profile (`-profile`, `-P`, `-ProfileManager`) or carries a
+/// `--`: then the refusals say what to add. The same refusals hold for what the agent added
+/// ([`GECKO_HARMLESS_SWITCHES`]). The folder's `user.js` (no first-run pages, accessibility on)
+/// is the caller's to write before the start (`browser::prepare_gecko`). Firefox has no
+/// DevTools port here: its page's picture is its window's own.
+pub fn gecko_browser_line(cmd: &str, folder: &dyn Fn(&str) -> String) -> Option<String> {
+    let (prog, rest) = crate::desktop::split_program(cmd);
+    let base = prog.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    let exe = if base.ends_with(".exe") {
+        base
+    } else {
+        format!("{base}.exe")
+    };
+    if family_of_name(&exe) != Some(Family::Gecko) {
+        return None;
+    }
+    if switches_of(rest)
+        .iter()
+        .any(|s| matches!(s.as_str(), "profile" | "p" | "profilemanager"))
+        || args_of(rest).iter().any(|t| t == "--")
+    {
+        return None;
+    }
+    let program = if cmd.trim_start().starts_with('"') {
+        format!("\"{prog}\"")
+    } else {
+        prog.to_string()
+    };
+    let line = format!(
+        "{program} -profile \"{}\" -no-remote -new-instance{rest}",
+        folder(&exe)
+    );
+    remember_built(&line, rest);
     Some(line)
 }
 
@@ -1813,13 +1912,56 @@ pub fn edge_signin_off(cmd: &str) -> bool {
         .any(|f| f.trim() == EDGE_NO_SIGNIN.to_ascii_lowercase())
 }
 
-/// The profile folder a Chromium browser's command line puts it on (the last one named), when
-/// it is a folder of its own.
+/// The profile folder a browser's command line puts it on (the last one named: Chromium's
+/// `--user-data-dir=`, Firefox's `-profile`), by the browser's program name.
 pub fn own_profile_folder(name: &str, cmd: &str) -> Option<String> {
-    match family_of_name(name) {
-        Some(Family::Chromium) => chromium_profile_folder(cmd),
-        _ => None,
+    profile_folder(family_of_name(name)?, cmd)
+}
+
+/// Whether a Firefox-family command line is one of its child processes' (a page's, a GPU
+/// one's: `-contentproc`), which name no profile and belong to the browser that started them.
+pub fn gecko_child(cmd: &str) -> bool {
+    argv(cmd)
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("-contentproc"))
+}
+
+/// The profile folder a browser of `family` takes from its command line: Chromium the LAST
+/// `--user-data-dir=`, Firefox the FIRST `-profile` (a line naming more than one is refused
+/// before it starts: [`gecko_profiles`]).
+pub fn profile_folder(family: Family, cmd: &str) -> Option<String> {
+    match family {
+        Family::Chromium => chromium_profile_folder(cmd),
+        Family::Gecko => profile_args(Family::Gecko, cmd)
+            .into_iter()
+            .next()
+            .flatten(),
     }
+}
+
+/// The switches among every word of a line (a wrapper's inner line too: `cmd /c "..."`).
+fn switch_words(cmd: &str) -> Vec<String> {
+    cmd.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+        .filter(|w| w.starts_with('-') || w.starts_with('/'))
+        .filter_map(switch_name)
+        .collect()
+}
+
+/// How many profiles a Firefox-family line names: each `-profile` / `--profile=` and each
+/// `-P` (a named profile, or the profile manager), with `-` / `--` / `/` (pure).
+pub fn gecko_profiles(cmd: &str) -> usize {
+    let named = switch_words(cmd)
+        .iter()
+        .filter(|s| matches!(s.as_str(), "p" | "profilemanager"))
+        .count();
+    profile_args(Family::Gecko, cmd).len() + named
+}
+
+/// Whether a Firefox-family line carries `-new-instance`: the switch that keeps a start from
+/// being handed to a copy already running (`-no-remote` did that once; current Firefox drops
+/// it unread, nsAppRunner.cpp). Without it a start may go to the owner's own Firefox (pure).
+pub fn gecko_new_instance(cmd: &str) -> bool {
+    switch_words(cmd).iter().any(|s| s == "new-instance")
 }
 
 /// The profile folder a Chromium command line names last (the one the browser takes).
@@ -1969,24 +2111,131 @@ pub fn clippy_keys_in(root: &std::path::Path) -> HashSet<String> {
     keys
 }
 
+/// Why a Firefox-family profile folder holds the owner's logins (pure): an account is signed in
+/// to it (`signed_in`: its `signedInUser.json`; the browser syncs that account's saved passwords
+/// into it), or its key file (`key`: a digest of its `key4.db`, which opens its saved passwords)
+/// is one of the owner's own profiles' (a copy) or of clippy's own browser's (`clippy`).
+pub fn gecko_owners(
+    signed_in: bool,
+    key: Option<u64>,
+    owner: &HashSet<u64>,
+    clippy: &HashSet<u64>,
+) -> Option<&'static str> {
+    if signed_in {
+        return Some("signed in to an account");
+    }
+    let key = key?;
+    if owner.contains(&key) {
+        return Some("a copy of the owner's own profile (their saved passwords open with its key)");
+    }
+    clippy.contains(&key).then_some(
+        "a copy of clippy's own browser profile (the sites the owner signed in to there open with its key)",
+    )
+}
+
+/// A digest of a small file's bytes (a `key4.db`), None when it can't be read.
+fn file_key(file: &std::path::Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if std::fs::metadata(file).ok()?.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(file).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(h.finish())
+}
+
+/// Where Firefox and its kin keep the owner's profiles, under `%APPDATA%`.
+const OWNER_GECKO_ROOTS: &[&str] = &[
+    r"Mozilla\Firefox\Profiles",
+    r"librewolf\Profiles",
+    r"Waterfox\Profiles",
+    r"Floorp\Profiles",
+    r"zen\Profiles",
+];
+
+/// The `key4.db` digests of the owner's own Firefox-family profiles, read once a process
+/// (looked at again after ten minutes).
+fn gecko_owner_keys() -> HashSet<u64> {
+    use std::sync::{Mutex, OnceLock};
+    type Keys = Option<(std::time::Instant, HashSet<u64>)>;
+    static KEYS: OnceLock<Mutex<Keys>> = OnceLock::new();
+    let cell = KEYS.get_or_init(|| Mutex::new(None));
+    let mut g = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, keys)) = g.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(600)
+    {
+        return keys.clone();
+    }
+    let mut keys = HashSet::new();
+    if let Some(base) = std::env::var_os("APPDATA") {
+        for rel in OWNER_GECKO_ROOTS {
+            let Ok(rd) = std::fs::read_dir(std::path::Path::new(&base).join(rel)) else {
+                continue;
+            };
+            for e in rd.flatten().take(32) {
+                keys.extend(file_key(&e.path().join("key4.db")));
+            }
+        }
+    }
+    *g = Some((std::time::Instant::now(), keys.clone()));
+    keys
+}
+
+/// The `key4.db` digests of clippy's own Firefox-family browser profiles under `root` (the
+/// settings folder).
+fn clippy_gecko_keys_in(root: &std::path::Path) -> HashSet<u64> {
+    let mut keys = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return keys;
+    };
+    for e in rd.flatten().take(64) {
+        if e.file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("browser-")
+        {
+            keys.extend(file_key(&e.path().join("key4.db")));
+        }
+    }
+    keys
+}
+
 /// Whether the browser profile folder `folder` holds the owner's logins ([`profile_owners`]).
 pub fn profile_signed_in(folder: &str) -> bool {
     profile_owners(folder).is_some()
 }
 
-/// Why the browser profile folder `folder` holds the owner's logins ([`local_state_owners`] of
-/// its `Local State`), None when it doesn't. Asked at every scan, so the answer is kept until
-/// the file changes (its size and write time). A file that can't be read (not written yet)
-/// holds nothing.
+/// A file's size and write time, None when it isn't there.
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn stamp_of(file: &std::path::Path) -> Stamp {
+    std::fs::metadata(file)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Why the browser profile folder `folder` holds the owner's logins, None when it doesn't: a
+/// Chromium folder by its `Local State` ([`local_state_owners`]), a Firefox-family one by its
+/// `signedInUser.json` and `key4.db` ([`gecko_owners`]). Asked at every scan, so the answer is
+/// kept until those files change (their size and write time). A file that can't be read (not
+/// written yet) holds nothing.
 pub fn profile_owners(folder: &str) -> Option<&'static str> {
     use std::sync::{Mutex, OnceLock};
-    type Seen = HashMap<String, ((u64, Option<std::time::SystemTime>), Option<&'static str>)>;
+    type Seen = HashMap<String, ([Stamp; 3], Option<&'static str>)>;
     static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
-    let file = std::path::Path::new(folder).join("Local State");
-    let Ok(meta) = std::fs::metadata(&file) else {
+    let dir = std::path::Path::new(folder);
+    let file = dir.join("Local State");
+    let stamp = [
+        stamp_of(&file),
+        stamp_of(&dir.join("key4.db")),
+        stamp_of(&dir.join("signedInUser.json")),
+    ];
+    if stamp.iter().all(Option::is_none) {
         return None;
-    };
-    let stamp = (meta.len(), meta.modified().ok());
+    }
     let key = folder.to_ascii_lowercase();
     let mut seen = SEEN
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -1998,16 +2247,28 @@ pub fn profile_owners(folder: &str) -> Option<&'static str> {
         return *v;
     }
     // clippy's own profile carries its own keys; any other folder that does is a copy of it
-    let clippy = match crate::desktop::settings_dir() {
-        Some(root) if !clippy_profile(folder) => clippy_keys_in(&root),
-        _ => HashSet::new(),
-    };
-    let v = if meta.len() <= 8 * 1024 * 1024 {
-        std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| local_state_owners_with(&t, &owner_keys(), &clippy))
-    } else {
-        None
+    let own = clippy_profile(folder);
+    let root = crate::desktop::settings_dir().filter(|_| !own);
+    let v = match stamp[0] {
+        Some((len, _)) if len <= 8 * 1024 * 1024 => {
+            let clippy = root.as_deref().map(clippy_keys_in).unwrap_or_default();
+            std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| local_state_owners_with(&t, &owner_keys(), &clippy))
+        }
+        Some(_) => None,
+        None => {
+            let clippy = root
+                .as_deref()
+                .map(clippy_gecko_keys_in)
+                .unwrap_or_default();
+            gecko_owners(
+                stamp[2].is_some(),
+                file_key(&dir.join("key4.db")),
+                &gecko_owner_keys(),
+                &clippy,
+            )
+        }
     };
     if seen.len() > 64 {
         seen.clear();
@@ -2035,8 +2296,8 @@ pub fn launch_refusal_for(cmd: &str, cwd: Option<&str>, owner_screen: bool) -> O
     }
     // a profile folder that already holds the owner's logins (Edge signed an earlier run in, or
     // it was copied from one of theirs), whatever the folder is called
-    if let Some(folder) = chromium_profile_folder(cmd)
-        && chromium_line(cmd)
+    if let Some(family) = line_family(cmd)
+        && let Some(folder) = profile_folder(family, cmd)
         && let Some(why) = profile_owners(&folder)
     {
         return Some(format!(
@@ -2069,6 +2330,11 @@ pub fn launch_refusal_for(cmd: &str, cwd: Option<&str>, owner_screen: bool) -> O
 
 /// Whether a line's program is a Chromium browser (by name or by what sits beside it).
 fn chromium_line(cmd: &str) -> bool {
+    line_family(cmd) == Some(Family::Chromium)
+}
+
+/// The family of a line's program, when it is a browser (by name or by what sits beside it).
+fn line_family(cmd: &str) -> Option<Family> {
     let (prog, _) = crate::desktop::split_program(cmd);
     let p = prog.trim_matches('"');
     let base = p
@@ -2081,8 +2347,7 @@ fn chromium_line(cmd: &str) -> bool {
     } else {
         format!("{base}.exe")
     };
-    family_of_name(&exe) == Some(Family::Chromium)
-        || family_of_file(&long_path(p)) == Some(Family::Chromium)
+    family_of_name(&exe).or_else(|| family_of_file(&long_path(p)))
 }
 
 /// Why a script or shortcut may not be started (what it starts, line by line), None when it may.
@@ -2308,7 +2573,7 @@ fn shortcut_target(file: &std::path::Path) -> Option<(String, String)> {
 }
 
 /// `%NAME%` in a path put in from the environment (a shortcut's raw target).
-fn expand_env(s: &str) -> String {
+pub(crate) fn expand_env(s: &str) -> String {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     if !s.contains('%') {
         return s.to_string();
@@ -2394,6 +2659,13 @@ pub struct Private {
     /// The processes of the browser the owner lent: left out of [`Private::pids`] while the
     /// grant lasts.
     pub granted: HashSet<u32>,
+    /// The lent browser's processes while a window of it shows one of the browser's own pages
+    /// (its settings, saved passwords, extensions: `gate::walls_lent_browser`): private again
+    /// until no window does ([`wall_own_pages`]). In [`Private::pids`] too.
+    pub own_page: HashSet<u32>,
+    /// The windows of it at those pages (handle, title), named in the refusal; handle 0 when
+    /// the owner's desktop couldn't be looked at.
+    pub own_page_windows: Vec<(isize, String)>,
 }
 
 impl Private {
@@ -2403,6 +2675,90 @@ impl Private {
     pub fn label(&self, pid: u32) -> &str {
         self.why.get(&pid).map(String::as_str).unwrap_or("private")
     }
+    /// What an element of process `pid` answers when it is private: the lent browser at one
+    /// of its own pages says so, naming the window that is there; anything else is a private
+    /// window.
+    pub fn refusal(&self, pid: u32) -> String {
+        if self.own_page.contains(&pid) {
+            self.own_page_refusal()
+        } else {
+            "that element is in a private window".into()
+        }
+    }
+    /// Why the lent browser is private again: which of its windows is at one of its own pages.
+    pub fn own_page_refusal(&self) -> String {
+        own_page_refusal(&self.own_page_windows)
+    }
+    /// This scan with the lent browser counted as lent even while it shows one of its own
+    /// pages: for `web open window=`, which opens a web page in a new tab of it and reads
+    /// nothing of the tab it was at.
+    pub fn own_pages_lent(mut self) -> Private {
+        for pid in std::mem::take(&mut self.own_page) {
+            self.pids.remove(&pid);
+            self.why.remove(&pid);
+            self.granted.insert(pid);
+        }
+        self.own_page_windows.clear();
+        self
+    }
+}
+
+/// Why the lent browser is private while it shows one of its own pages.
+pub const AT_OWN_PAGE: &str = "the owner's browser, at one of its own pages";
+
+/// What a call on the lent browser answers while windows of it are at its own pages (pure):
+/// which ones (handle and title words), so the owner can be told.
+pub fn own_page_refusal(at: &[(isize, String)]) -> String {
+    let named: Vec<String> = at
+        .iter()
+        .filter(|(h, _)| *h != 0)
+        .take(3)
+        .map(|(h, t)| {
+            let t: String = t.chars().take(60).collect();
+            format!("{} \"{t}\"", crate::util::hwnd_hex(*h))
+        })
+        .collect();
+    if named.is_empty() {
+        return "the owner's lent browser couldn't be checked for its own pages (settings, passwords) on their screen, so clippy doesn't read or use it now: try again in a moment".into();
+    }
+    format!(
+        "the owner's lent browser has a window at one of its own pages (settings, passwords, history, extensions): {}. Clippy doesn't read or use that browser while one is there: ask the owner to leave that page (web action=open url=... window=<that window> opens a web page in a new tab of it)",
+        named.join(", ")
+    )
+}
+
+/// The lent browser's windows (of `lent`, its processes) at one of its own pages, with their
+/// titles (pure): `shows` is asked only of the lent browser's windows.
+pub fn own_page_windows(
+    windows: &[(isize, u32)],
+    lent: &HashSet<u32>,
+    shows: &dyn Fn(isize) -> bool,
+    title: &dyn Fn(isize) -> String,
+) -> Vec<(isize, String)> {
+    windows
+        .iter()
+        .filter(|(h, pid)| lent.contains(pid) && shows(*h))
+        .map(|(h, _)| (*h, title(*h)))
+        .collect()
+}
+
+/// The lent browser (`p.granted`) made private again while windows of it show one of the
+/// browser's own pages (`find`: those windows, from the lent processes; asked only while
+/// something is lent).
+pub fn wall_own_pages(p: &mut Private, find: impl FnOnce(&HashSet<u32>) -> Vec<(isize, String)>) {
+    if p.granted.is_empty() {
+        return;
+    }
+    let at = find(&p.granted);
+    if at.is_empty() {
+        return;
+    }
+    for pid in std::mem::take(&mut p.granted) {
+        p.pids.insert(pid);
+        p.why.insert(pid, AT_OWN_PAGE.into());
+        p.own_page.insert(pid);
+    }
+    p.own_page_windows = at;
 }
 
 /// Which processes are private right now, from one snapshot (with the grant in force, if any).
@@ -2432,6 +2788,7 @@ pub fn scan_with(procs: &[Proc]) -> Private {
             }
         }
     }
+    wall_own_pages(&mut p, crate::web::lent_own_page_windows);
     p
 }
 
@@ -2524,10 +2881,12 @@ pub fn scan_granted(
             // the owner's own profile, or a folder of its own that came up SIGNED IN (Edge does
             // that to a new folder by itself): the owner's logins either way
             command_line(pr.pid).and_then(|c| {
-                let folder = match f {
-                    Family::Chromium => chromium_profile_folder(&c),
-                    Family::Gecko => None,
-                };
+                // a Firefox child process names no profile: it is its parent's (the tree below
+                // makes it private with it)
+                if f == Family::Gecko && gecko_child(&c) {
+                    return None;
+                }
+                let folder = profile_folder(f, &c);
                 let default = on_owner_profile(f, &c);
                 if default || folder.is_some_and(|f| signed_in(&f)) {
                     owners.insert(pr.pid);
@@ -3611,6 +3970,276 @@ mod tests {
         // another folder of the agent's own is its business
         let other = r"msedge.exe --user-data-dir=C:\Temp\agent --disable-features=msImplicitSignin --proxy-server=x https://x";
         assert_eq!(launch_refusal(other), None);
+    }
+
+    /// clippy's own Firefox (and its kin) is walled as its Edge is: its line names a folder of
+    /// its own and never hands the start to a Firefox already running; after it only addresses
+    /// and the window's own switches; the folder named by hand is refused; the owner's own
+    /// Firefox stays theirs; a Firefox child process is its parent's.
+    #[test]
+    fn clippys_own_firefox_is_walled_as_its_edge_is() {
+        let folder = crate::desktop::settings_dir()
+            .unwrap()
+            .join("browser-firefox")
+            .to_string_lossy()
+            .into_owned();
+        let f = |_: &str| folder.clone();
+        let line = gecko_browser_line("firefox.exe https://example.com", &f).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "firefox.exe -profile \"{folder}\" -no-remote -new-instance https://example.com"
+            )
+        );
+        assert_eq!(launch_refusal(&line), None);
+        assert_eq!(
+            own_profile_folder("firefox.exe", &line).as_deref(),
+            Some(folder.as_str())
+        );
+        assert!(!on_owner_profile(Family::Gecko, &line));
+        let full = gecko_browser_line(
+            r#""C:\Program Files\Mozilla Firefox\firefox.exe" https://x"#,
+            &f,
+        )
+        .unwrap();
+        assert!(
+            full.starts_with(r#""C:\Program Files\Mozilla Firefox\firefox.exe" -profile ""#),
+            "{full}"
+        );
+        assert_eq!(launch_refusal(&full), None, "{full}");
+        for ok in [
+            "firefox.exe -new-window https://x",
+            "librewolf.exe -private-window https://x",
+            "zen.exe --new-tab https://x",
+            "waterfox.exe -width 900 -height 700 https://x",
+            "floorp.exe https://x",
+        ] {
+            let line = gecko_browser_line(ok, &f).unwrap();
+            assert_eq!(launch_refusal(&line), None, "{ok}");
+        }
+        for (bad, name) in [
+            (
+                "firefox.exe -remote-debugging-port 9222 https://x",
+                "remote-debugging-port",
+            ),
+            ("firefox.exe -marionette https://x", "marionette"),
+            ("firefox.exe --headless https://x", "headless"),
+            (
+                "firefox.exe https://x -start-debugger-server 6000",
+                "start-debugger-server",
+            ),
+            ("firefox.exe -jsconsole https://x", "jsconsole"),
+            ("firefox.exe -devtools https://x", "devtools"),
+        ] {
+            let line = gecko_browser_line(bad, &f).unwrap();
+            let why = launch_refusal(&line).unwrap_or_else(|| panic!("{bad}"));
+            assert!(
+                why.contains(name) && why.contains("new-window"),
+                "{bad}: {why}"
+            );
+        }
+        // a profile of its own named, or no Firefox: no line (the refusals say what to add)
+        for none in [
+            "firefox.exe -P default https://x",
+            r"firefox.exe -profile C:\x https://x",
+            "firefox.exe -ProfileManager",
+            "firefox.exe -- https://x",
+            "msedge.exe https://x",
+            "notepad.exe x",
+        ] {
+            assert!(gecko_browser_line(none, &f).is_none(), "{none}");
+        }
+        // the folder named by hand
+        let by_hand = format!("firefox.exe -profile \"{folder}\" -no-remote https://x");
+        let why = launch_refusal(&by_hand).expect("named by hand");
+        assert!(why.contains("clippy's own browser profile"), "{why}");
+        // the owner's own Firefox: refused, and told the Firefox way to a folder of its own
+        let why = launch_refusal("firefox.exe https://x").unwrap();
+        assert!(
+            why.contains("-profile") && !why.contains("user-data-dir"),
+            "{why}"
+        );
+        let why = launch_refusal("msedge.exe --profile-directory=Default https://x").unwrap();
+        assert!(why.contains("user-data-dir"), "{why}");
+        // a child process names no profile: it is its parent's, not the owner's browser
+        let child = r#""C:\Program Files\Mozilla Firefox\firefox.exe" -contentproc --channel="1.2" -childID 1 -isForBrowser -prefsLen 1 tab"#;
+        assert!(gecko_child(child));
+        assert!(!gecko_child(&line) && !gecko_child("firefox.exe https://x"));
+    }
+
+    /// F3: Firefox takes the FIRST profile its line names (Chromium the last). A line naming
+    /// clippy's folder first and another after was read as the other: not refused, and it
+    /// opened clippy's signed-in profile with a debug switch. A line naming more than one
+    /// profile is refused, however they are named.
+    #[test]
+    fn firefox_takes_the_first_profile_and_a_line_naming_two_is_refused() {
+        let folder = crate::desktop::settings_dir()
+            .unwrap()
+            .join("browser-firefox")
+            .to_string_lossy()
+            .into_owned();
+        let two = format!(r#"firefox.exe -profile "{folder}" -profile C:\Temp\x -marionette"#);
+        assert_eq!(
+            profile_folder(Family::Gecko, &two).as_deref(),
+            Some(folder.as_str()),
+            "the first"
+        );
+        assert_eq!(
+            profile_folder(
+                Family::Chromium,
+                r"chrome.exe --user-data-dir=C:\a --user-data-dir=C:\b"
+            )
+            .as_deref(),
+            Some(r"C:\b"),
+            "Chromium: the last"
+        );
+        assert!(launch_refusal(&two).is_some(), "{two}");
+        for many in [
+            r"firefox.exe -profile C:\Temp\a -new-instance -profile C:\Temp\b https://x",
+            r"firefox.exe -profile C:\Temp\a -new-instance -P work https://x",
+            r"firefox.exe -P one -P two -new-instance",
+            r"firefox.exe --profile=C:\Temp\a -new-instance --profile C:\Temp\b",
+            r"firefox.exe -profile C:\Temp\a -new-instance /P x",
+            r#"cmd /c "firefox.exe -profile C:\Temp\a -new-instance -profile C:\Temp\b""#,
+        ] {
+            assert!(gecko_profiles(many) >= 2, "{many}");
+            let why = launch_refusal(many).unwrap_or_else(|| panic!("{many}"));
+            assert!(
+                why.contains("more than one profile") || why.contains("owner"),
+                "{many}: {why}"
+            );
+        }
+        assert_eq!(gecko_profiles(r"firefox.exe -profile C:\Temp\a"), 1);
+        assert_eq!(gecko_profiles(r"firefox.exe --profile=C:\Temp\a"), 1);
+        assert_eq!(
+            profile_folder(
+                Family::Gecko,
+                r#"firefox.exe "--profile=C:\Temp\a b" https://x"#
+            )
+            .as_deref(),
+            Some(r"C:\Temp\a b")
+        );
+        assert_eq!(gecko_profiles("firefox.exe --profile-directory=x"), 0);
+    }
+
+    /// F4: a Firefox started by hand on a folder of its own carries `-new-instance` (current
+    /// Firefox reads no `-no-remote`): without it the start may be handed to the owner's own
+    /// Firefox, running on their profile and their screen.
+    #[test]
+    fn a_firefox_of_its_own_starts_as_a_new_instance() {
+        for handed in [
+            r#"firefox.exe -profile "C:\Temp\x" https://x"#,
+            r#"firefox.exe -profile "C:\Temp\x" -no-remote https://x"#,
+            r#"librewolf.exe --profile=C:\Temp\x https://x"#,
+        ] {
+            let why = launch_refusal(handed).unwrap_or_else(|| panic!("{handed}"));
+            assert!(why.contains("-new-instance"), "{handed}: {why}");
+        }
+        for own in [
+            r#"firefox.exe -profile "C:\Temp\x" -new-instance https://x"#,
+            r#"firefox.exe -profile "C:\Temp\x" -no-remote --new-instance https://x"#,
+        ] {
+            assert_eq!(launch_refusal(own), None, "{own}");
+        }
+        assert!(gecko_new_instance("firefox.exe -new-instance"));
+        assert!(!gecko_new_instance(
+            "firefox.exe -no-remote https://x/-new-instance"
+        ));
+    }
+
+    /// F2: while a window of the lent browser shows one of its own pages, every process of that
+    /// browser is private again (pictures black it out, every tool refuses it with the
+    /// browser's-own-page answer); `web open` alone still takes it, for a new tab.
+    #[test]
+    fn the_lent_browser_at_its_own_pages_is_private_again() {
+        let lent = || {
+            let mut p = Private::default();
+            p.granted.extend([40, 41]);
+            p.pids.insert(7);
+            p
+        };
+        let windows = [(0x10, 40), (0x20, 99), (0x30, 41)];
+        let title = |h: isize| format!("Settings {h}");
+        let mut p = lent();
+        wall_own_pages(&mut p, |lent| {
+            own_page_windows(&windows, lent, &|h| h == 0x10, &title)
+        });
+        assert!(p.has(40) && p.has(41) && p.granted.is_empty(), "walled");
+        // R2: the refusal names the window that is there, so the owner can be told
+        let why = p.refusal(41);
+        assert!(why.contains("0x10 \"Settings 16\""), "{why}");
+        assert_eq!(p.refusal(7), "that element is in a private window");
+        assert_eq!(p.label(40), AT_OWN_PAGE);
+        let back = p.own_pages_lent();
+        assert!(back.granted.contains(&40) && !back.has(40) && back.has(7));
+        assert!(back.own_page_windows.is_empty());
+        // only the lent browser's windows are looked at, and only while one is lent
+        let mut p = lent();
+        let asked = std::cell::Cell::new(0);
+        wall_own_pages(&mut p, |lent| {
+            own_page_windows(
+                &windows,
+                lent,
+                &|h| {
+                    asked.set(asked.get() + 1);
+                    h == 0x20
+                },
+                &title,
+            )
+        });
+        assert!(
+            p.granted.contains(&40) && !p.has(40),
+            "a web page: still lent"
+        );
+        assert_eq!(asked.get(), 2, "window 0x20 is not the lent browser's");
+        let mut none = Private::default();
+        wall_own_pages(&mut none, |_| panic!("nothing is lent"));
+        // the owner's desktop couldn't be looked at: walled, and said so
+        let mut p = lent();
+        wall_own_pages(&mut p, |_| vec![(0, String::new())]);
+        assert!(p.has(40) && p.refusal(40).contains("couldn't be checked"));
+    }
+
+    /// A Firefox-family profile holds the owner's logins when an account is signed in to it or
+    /// its key file is one of the owner's profiles' or clippy's own browser's.
+    #[test]
+    fn a_firefox_profile_signed_in_or_copied_is_the_owners() {
+        let owner: HashSet<u64> = [7].into();
+        let clippy: HashSet<u64> = [9].into();
+        assert!(
+            gecko_owners(true, None, &owner, &clippy)
+                .unwrap()
+                .contains("signed in")
+        );
+        assert!(
+            gecko_owners(false, Some(7), &owner, &clippy)
+                .unwrap()
+                .contains("owner's own")
+        );
+        assert!(
+            gecko_owners(false, Some(9), &owner, &clippy)
+                .unwrap()
+                .contains("clippy's own")
+        );
+        assert_eq!(gecko_owners(false, Some(1), &owner, &clippy), None);
+        assert_eq!(gecko_owners(false, None, &owner, &clippy), None);
+        // read from the folder: a copied key4.db, then a signed-in account
+        let dir = scratch("gecko-owners");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("key4.db"), b"same key").unwrap();
+        std::fs::write(b.join("key4.db"), b"same key").unwrap();
+        assert_eq!(file_key(&a.join("key4.db")), file_key(&b.join("key4.db")));
+        assert_eq!(profile_owners(&a.to_string_lossy()), None);
+        std::fs::write(a.join("signedInUser.json"), b"{}").unwrap();
+        assert!(
+            profile_owners(&a.to_string_lossy())
+                .unwrap()
+                .contains("signed in")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A copy of the owner's profile has their keys: it opens their saved passwords.

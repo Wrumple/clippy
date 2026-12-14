@@ -505,6 +505,9 @@ pub fn resolve(want: &Value, private: &Private) -> Result<Win, String> {
             });
         }
         let pid = pid_of(hw);
+        if private.own_page.contains(&pid) {
+            return Err(private.refusal(pid));
+        }
         if private.has(pid) {
             let mut no = format!(
                 "that window is private ({}): it is never shown or touched",
@@ -1102,6 +1105,25 @@ pub fn windows_here() -> Vec<isize> {
         let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
     }
     out
+}
+
+/// The shown top-level windows of a browser (Chromium's, Firefox's) on this thread's desktop,
+/// with their processes: (handle, pid).
+pub fn browser_windows_here() -> Vec<(isize, u32)> {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    windows_here()
+        .into_iter()
+        .filter_map(|raw| {
+            let h = HWND(raw as *mut _);
+            // SAFETY: a pure query.
+            if !unsafe { IsWindowVisible(h) }.as_bool() {
+                return None;
+            }
+            let c = class_of(h);
+            (c.starts_with("Chrome_WidgetWin") || c == "MozillaWindowClass")
+                .then(|| (raw, pid_of(h)))
+        })
+        .collect()
 }
 
 /// Where process `pid` shows windows other than on the desktop this thread works on: one line

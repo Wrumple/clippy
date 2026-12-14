@@ -651,6 +651,30 @@ pub fn set_headless_enabled(on: bool) -> Result<(), String> {
 
 /// Set `key` of clippy's own `settings.json` to `on`, keeping the rest of the file.
 fn set_own_switch(key: &str, on: bool) -> Result<(), String> {
+    set_own_value(key, Value::Bool(on))
+}
+
+/// Clippy's own `settings.json`, as text (a test's stand-in in the tests).
+pub fn own_settings() -> Option<String> {
+    own_switch()
+}
+
+/// Set `key` of clippy's own `settings.json` to `value`, keeping the rest of the file.
+pub fn set_own_value(key: &str, value: Value) -> Result<(), String> {
+    #[cfg(test)]
+    if TEST_SETTINGS.with(|s| s.borrow().is_some()) {
+        return TEST_SETTINGS.with(|s| {
+            let mut s = s.borrow_mut();
+            let mut v = s
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            v[key] = value;
+            *s = Some(v.to_string());
+            Ok(())
+        });
+    }
     let d = settings_dir().ok_or("LOCALAPPDATA is not set")?;
     std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     let f = d.join("settings.json");
@@ -659,7 +683,7 @@ fn set_own_switch(key: &str, on: bool) -> Result<(), String> {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}));
-    v[key] = Value::Bool(on);
+    v[key] = value;
     std::fs::write(&f, v.to_string()).map_err(|e| format!("{}: {e}", f.display()))
 }
 

@@ -1052,8 +1052,9 @@ pub fn ui_tree(ctx: &mut Ctx, a: &Value) -> R {
             .get(r)
             .cloned()
             .ok_or_else(|| format!("unknown ref {r}"))?;
-        if p.has(win::pid_of(HWND(e.hwnd as *mut _))) {
-            return Err("that element is in a private window".into());
+        let pid = win::pid_of(HWND(e.hwnd as *mut _));
+        if p.has(pid) {
+            return Err(p.refusal(pid));
         }
         let u = ctx.uia()?;
         let el = u.resolve(&e)?;

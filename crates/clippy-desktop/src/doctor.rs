@@ -435,50 +435,16 @@ pub(crate) mod os {
         }
     }
 
-    /// The browser `web` starts (Edge): where Windows finds it.
+    /// The browser `web` starts (the owner's setting, `auto` by default) and where it is.
     pub fn browser() -> Check {
         const NAME: &str = "browser";
-        const EXE: &str = "msedge.exe";
-        let found = crate::desktop::app_paths_line(EXE)
-            .map(|l| {
-                crate::desktop::split_program(&l)
-                    .0
-                    .trim_matches('"')
-                    .to_string()
-            })
-            .or_else(|| search_path(EXE));
-        match found {
-            Some(p) if std::path::Path::new(&p).is_file() => {
-                Check::ok(NAME, format!("Edge (web uses it): {p}"))
-            }
-            Some(p) => Check::warn(
+        match crate::browser::chosen() {
+            Ok(c) => Check::ok(
                 NAME,
-                format!(
-                    "Windows names {p} for Edge, but there is no such file: install Microsoft Edge (web uses it)"
-                ),
+                format!("{} (web uses it): {}", c.label(), c.path.display()),
             ),
-            None => Check::warn(
-                NAME,
-                "Microsoft Edge not found: web needs it (install Edge); the other tools work",
-            ),
+            Err(e) => Check::warn(NAME, format!("{e}. web needs one; the other tools work")),
         }
-    }
-
-    /// Where `SearchPath` finds a program (the folders CreateProcess looks in).
-    fn search_path(name: &str) -> Option<String> {
-        let n = crate::util::wide(name);
-        let mut buf = vec![0u16; 1024];
-        // SAFETY: a NUL-terminated name and a buffer of the length given.
-        let len = unsafe {
-            windows::Win32::Storage::FileSystem::SearchPathW(
-                PCWSTR::null(),
-                PCWSTR(n.as_ptr()),
-                PCWSTR::null(),
-                Some(&mut buf),
-                None,
-            )
-        } as usize;
-        (len > 0 && len < buf.len()).then(|| String::from_utf16_lossy(&buf[..len]))
     }
 
     /// The ghost apps' helper beside the program: there, loads, has its entry point. Its

@@ -686,6 +686,18 @@ pub fn page_address(docs: &[(String, i64)]) -> Option<String> {
         .map(|(v, _)| v.trim().to_string())
 }
 
+/// The address of the page a browser window shows among its Documents (`(value, area)`,
+/// pure): the largest that is not the browser's own interface (Firefox's window, a docked pane
+/// of its developer tools), whatever its address: a web page, a file, or one of the browser's
+/// own pages (`about:logins`), which the lent browser's wall must see. [`page_address`] takes
+/// web and file pages only, and would take a web frame inside `about:addons` for the page.
+pub fn shown_page(docs: &[(String, i64)]) -> Option<String> {
+    docs.iter()
+        .filter(|(v, a)| *a > 0 && !v.trim().is_empty() && !browser_ui_doc(v) && !devtools_url(v))
+        .max_by_key(|(_, a)| *a)
+        .map(|(v, _)| v.trim().to_string())
+}
+
 /// The site line of the owner's question: the host of the page's address, else "in <browser>"
 /// when the browser is known, else none (pure).
 pub fn site_line(url: &str, browser: Option<&str>) -> Option<String> {
@@ -1404,21 +1416,49 @@ fn combo(k: &str) -> String {
     mods.join("+")
 }
 
-/// Whether a key closes a browser's tab or window or brings a closed one back: never sent to
-/// the owner's lent browser (pure).
-pub fn closes_browser_key(k: &str) -> bool {
+/// Whether a key closes a tab or the window of a browser of `family`, quits it, or brings a
+/// closed tab or window back: never sent to the owner's lent browser (pure). Both families:
+/// Ctrl+W, Ctrl+Shift+W, Ctrl+F4, Alt+F4, Ctrl+Shift+T, Ctrl+Q, Ctrl+Shift+Q; Opera's Exit is
+/// Ctrl+Shift+X; Firefox's Ctrl+Shift+N reopens a closed window.
+pub fn closes_browser_key(k: &str, family: crate::private::Family) -> bool {
+    use crate::private::Family;
+    let c = combo(k);
     matches!(
-        combo(k).as_str(),
-        "ctrl+w" | "ctrl+shift+w" | "ctrl+f4" | "alt+f4" | "ctrl+shift+t" | "ctrl+q"
-    )
+        c.as_str(),
+        "ctrl+w"
+            | "ctrl+shift+w"
+            | "ctrl+f4"
+            | "alt+f4"
+            | "ctrl+shift+t"
+            | "ctrl+q"
+            | "ctrl+shift+q"
+    ) || match family {
+        Family::Chromium => c == "ctrl+shift+x",
+        Family::Gecko => c == "ctrl+shift+n",
+    }
 }
 
-/// Whether a key opens a browser's developer tools (pure).
-pub fn opens_devtools_key(k: &str) -> bool {
+/// Whether a key opens the developer tools of a browser of `family`, or one of their panes
+/// (pure). Chromium: F12, Ctrl+Shift+I, J, C. Firefox: those, Ctrl+Shift+K (console),
+/// E (network), M (responsive design), Z (debugger), Ctrl+Alt+Shift+I (browser toolbox),
+/// Shift+F5, Shift+F7, Shift+F9 (performance, style editor, storage).
+pub fn opens_devtools_key(k: &str, family: crate::private::Family) -> bool {
+    let c = combo(k);
     matches!(
-        combo(k).as_str(),
+        c.as_str(),
         "f12" | "ctrl+shift+i" | "ctrl+shift+j" | "ctrl+shift+c"
-    )
+    ) || (family == crate::private::Family::Gecko
+        && matches!(
+            c.as_str(),
+            "ctrl+shift+k"
+                | "ctrl+shift+e"
+                | "ctrl+shift+m"
+                | "ctrl+shift+z"
+                | "alt+ctrl+shift+i"
+                | "shift+f5"
+                | "shift+f7"
+                | "shift+f9"
+        ))
 }
 
 /// Whether a key pastes (pure).
@@ -1435,20 +1475,161 @@ pub const DEVTOOLS: &str = "that is the browser's developer tools: clippy doesn'
 /// What clippy says when a file or a picture would be pasted or dropped into a page.
 pub const PASTE: &str = "a file or a picture goes into a page with web action=upload ref=<the page's control> file=<path> (the owner is asked): it is not pasted or dropped there";
 
-/// Whether a page's address is a browser's developer tools (pure).
+/// Whether a page's address is a browser's developer tools (pure): Chromium's `devtools://`
+/// and its `<browser>://inspect` page (which opens them on any tab), Firefox's own
+/// (`chrome://devtools/`, `about:devtools...`, `about:debugging`).
 pub fn devtools_url(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
-    u.starts_with("devtools://") || u.starts_with("chrome-devtools://")
+    if u.starts_with("devtools://")
+        || u.starts_with("chrome-devtools://")
+        || u.starts_with("chrome://devtools/")
+        || u.starts_with("about:devtools")
+        || u.starts_with("about:debugging")
+    {
+        return true;
+    }
+    // chrome://inspect, edge://inspect, brave://inspect/#devices
+    u.split_once("://").is_some_and(|(scheme, rest)| {
+        BROWSER_SCHEMES.contains(&scheme)
+            && (rest == "inspect" || rest.starts_with("inspect/") || rest.starts_with("inspect#"))
+    })
 }
 
 /// Whether a browser window's title is its developer tools' own window ("DevTools - ...",
-/// Firefox's "Developer Tools - ...") (pure).
+/// Firefox's "Developer Tools - ...", its Browser Toolbox and Browser Console) (pure).
 pub fn devtools_title(title: &str) -> bool {
     let t = title.trim();
     t == "DevTools"
         || t.starts_with("DevTools - ")
         || t.starts_with("Developer Tools - ")
+        || t.starts_with("Developer Tools \u{2014} ")
         || t.starts_with("Browser Toolbox")
+        || t.starts_with("Multiprocess Browser Toolbox")
+        || t == "Browser Console"
+        || t.starts_with("Browser Console - ")
+        || t.starts_with("Browser Console \u{2014} ")
+}
+
+/// The address schemes of browsers' own pages (settings, passwords, history, extensions).
+const BROWSER_SCHEMES: &[&str] = &[
+    "chrome",
+    "edge",
+    "brave",
+    "vivaldi",
+    "opera",
+    "whale",
+    "arc",
+    "yandex",
+    "browser",
+    "thorium",
+    "chrome-extension",
+    "moz-extension",
+    "extension",
+    "chrome-untrusted",
+    "chrome-search",
+    "devtools",
+    "chrome-devtools",
+    "resource",
+];
+
+/// Whether an address is a browser's own page, not a web page (pure): `about:` (but
+/// `about:blank`), `chrome://`, `edge://`, `brave://`, `vivaldi://`, `opera://`, an
+/// extension's page, a password manager's page under any name. In the owner's lent browser
+/// clippy neither reads nor acts on such a tab: it holds their settings, saved passwords,
+/// history, extensions.
+pub fn browser_page(url: &str) -> bool {
+    let mut u = url.trim().to_ascii_lowercase();
+    while let Some(inner) = u.strip_prefix("view-source:") {
+        u = inner.to_string();
+    }
+    if u.is_empty() {
+        return false;
+    }
+    if let Some(rest) = u.strip_prefix("about:") {
+        let what = rest.split(['?', '#']).next().unwrap_or("");
+        return what != "blank";
+    }
+    if let Some((scheme, _)) = u.split_once(':')
+        && BROWSER_SCHEMES.contains(&scheme)
+    {
+        return true;
+    }
+    // a browser maker's password manager on the web
+    let host = u
+        .split_once("://")
+        .map_or("", |(_, r)| r)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    matches!(host, "passwords.google.com" | "passwords.google")
+}
+
+/// Whether an address is a browser's new-tab or start page (pure): its shortcuts and a search
+/// box, none of the owner's settings or passwords; Chrome's is drawn with frames of its own
+/// (`chrome-untrusted://new-tab-page/one-google-bar`), which are of it. A window of the lent
+/// browser there leaves the rest of it lent ([`walls_lent_browser`]); the tab itself is still
+/// not read.
+pub fn start_page(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    let page = u
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if matches!(
+        page,
+        "about:blank"
+            | "about:newtab"
+            | "about:home"
+            | "about:privatebrowsing"
+            | "about:welcome"
+            | "chrome://vivaldi-webui/startpage"
+    ) {
+        return true;
+    }
+    let Some((scheme, rest)) = page.split_once("://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    matches!(
+        scheme,
+        "chrome" | "chrome-untrusted" | "edge" | "brave" | "vivaldi" | "opera"
+    ) && matches!(
+        host,
+        "newtab" | "new-tab-page" | "new-tab-page-third-party" | "startpage"
+    )
+}
+
+/// Whether a window of the owner's lent browser at `url` makes the whole browser private
+/// again (pure): one of its own pages ([`browser_page`]) that is not its new-tab or start page
+/// ([`start_page`]).
+pub fn walls_lent_browser(url: &str) -> bool {
+    browser_page(url) && !start_page(url)
+}
+
+/// Whether a window of the owner's lent browser makes the browser private again (pure), from
+/// the addresses it shows (its page's, its address bar's; empty ones left out) and whether it
+/// has a page area (a Chromium window's render child, any Firefox window): one of its own
+/// pages does; a window with a page area whose address can't be read does too (can't tell is
+/// no); a menu or a tooltip (no page area, no address) doesn't.
+pub fn lent_window_walls(addresses: &[String], page_area: bool) -> bool {
+    if addresses.is_empty() {
+        return page_area;
+    }
+    addresses.iter().any(|a| walls_lent_browser(a))
+}
+
+/// What clippy says of a browser's own page in the owner's lent browser.
+pub const BROWSER_PAGE: &str = "that tab is one of the browser's own pages (settings, passwords, history, extensions): clippy doesn't read or use those in the owner's browser. Open a web page in it with web action=open url=... window=...";
+
+/// Whether a Document's address is a browser's own interface, never a page (pure): Firefox
+/// draws its window as a document (`chrome://browser/content/browser.xhtml`), Vivaldi as an
+/// extension's page.
+pub fn browser_ui_doc(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("chrome://browser/content/")
+        || u.starts_with("chrome://global/content/")
+        || u.starts_with("chrome-extension://mpognobbkildjkofajifpdfhcoklimli/")
 }
 
 /// A menu item's or button's name as words, without the shortcut a menu shows after a tab
@@ -1471,7 +1652,57 @@ pub fn opens_devtools_item(name: &str, kind: &str) -> bool {
                 | "inspect accessibility properties"
                 | "browser console"
                 | "browser toolbox"
+                | "multiprocess browser toolbox"
+                | "remote debugging"
+                | "responsive design mode"
         )
+}
+
+/// Whether a menu item or button of a browser's own frame (not a page) opens one of the
+/// browser's own pages: its settings, saved passwords, extensions or add-ons, history,
+/// downloads, bookmarks manager (pure). In the owner's lent browser it is not pressed.
+pub fn opens_browser_page_item(name: &str, kind: &str) -> bool {
+    matches!(
+        kind,
+        "MenuItem" | "Button" | "SplitButton" | "ListItem" | "Hyperlink"
+    ) && {
+        // "History (Ctrl+H)" is History; "Settings and more (Alt+F)" (Edge's menu) is not one
+        let n = menu_words(name.split('(').next().unwrap_or(name));
+        [
+            "settings",
+            "options",
+            "preferences",
+            "passwords",
+            "password manager",
+            "google password manager",
+            "passwords and autofill",
+            "autofill and passwords",
+            "logins and passwords",
+            "extensions",
+            "manage extensions",
+            // (`words` reads "Add-ons" as "add ons")
+            "add ons and themes",
+            "add ons",
+            "history",
+            "show full history",
+            "manage history",
+            "downloads",
+            "manage downloads",
+            "bookmark manager",
+            "bookmarks manager",
+            "manage bookmarks",
+            "favorites",
+            "manage favorites",
+            "wallet",
+            "privacy and security",
+            "clear browsing data",
+            "delete browsing data",
+            "sync",
+            "profiles",
+            "manage profiles",
+        ]
+        .contains(&n.as_str())
+    }
 }
 
 /// Whether a control of a browser's own frame (its tab strip, title bar, menu: not a page)
@@ -2932,6 +3163,7 @@ mod tests {
     /// Shift+Enter from Enter.
     #[test]
     fn keys_that_close_a_lent_browser_open_devtools_or_paste_are_known_in_any_spelling() {
+        use crate::private::Family::{Chromium as C, Gecko as G};
         for k in [
             "ctrl+w",
             "Ctrl+W",
@@ -2944,25 +3176,41 @@ mod tests {
             "ctrl+shift+t",
             "ctrl+q",
             "lctrl+w",
+            "ctrl+shift+q",
         ] {
-            assert!(closes_browser_key(k), "{k}");
+            assert!(closes_browser_key(k, C), "{k}");
+            assert!(closes_browser_key(k, G), "{k}");
         }
-        for k in [
-            "w",
-            "ctrl+t",
-            "ctrl+shift+n",
-            "f4",
-            "ctrl+tab",
-            "alt+w",
-            "ctrl+alt+w",
-        ] {
-            assert!(!closes_browser_key(k), "{k}");
+        for k in ["w", "ctrl+t", "f4", "ctrl+tab", "alt+w", "ctrl+alt+w"] {
+            assert!(!closes_browser_key(k, C), "{k}");
+            assert!(!closes_browser_key(k, G), "{k}");
         }
+        // each family's own: Opera's Exit; Firefox's Undo Close Window (Chromium: a new
+        // InPrivate / Incognito window)
+        assert!(closes_browser_key("ctrl+shift+x", C) && !closes_browser_key("ctrl+shift+x", G));
+        assert!(closes_browser_key("Ctrl+Shift+N", G) && !closes_browser_key("ctrl+shift+n", C));
         for k in ["f12", "F12", "ctrl+shift+i", "Ctrl+Shift+J", "shift+ctrl+c"] {
-            assert!(opens_devtools_key(k), "{k}");
+            assert!(opens_devtools_key(k, C), "{k}");
+            assert!(opens_devtools_key(k, G), "{k}");
         }
-        for k in ["ctrl+i", "ctrl+c", "ctrl+shift+k", "f11", "i"] {
-            assert!(!opens_devtools_key(k), "{k}");
+        for k in ["ctrl+i", "ctrl+c", "f11", "i"] {
+            assert!(!opens_devtools_key(k, C), "{k}");
+            assert!(!opens_devtools_key(k, G), "{k}");
+        }
+        // Firefox's own: console, network, responsive design, debugger, browser toolbox, panes
+        for k in [
+            "ctrl+shift+k",
+            "Ctrl+Shift+E",
+            "ctrl+shift+m",
+            "ctrl+shift+z",
+            "ctrl+alt+shift+i",
+            "shift+alt+ctrl+I",
+            "shift+f7",
+            "shift+f5",
+            "shift+f9",
+        ] {
+            assert!(opens_devtools_key(k, G), "{k}");
+            assert!(!opens_devtools_key(k, C), "{k}");
         }
         for k in ["ctrl+v", "Ctrl+V", "shift+insert", "ctrl+shift+v"] {
             assert!(pastes_key(k), "{k}");
@@ -2974,6 +3222,174 @@ mod tests {
         assert!(!with_shift("enter") && !with_shift("ctrl+enter"));
     }
 
+    /// A browser's own pages (settings, passwords, extensions) are known in every browser's
+    /// spelling; a web page, a file and about:blank are pages; Firefox's and Vivaldi's own
+    /// window documents are the browser's interface.
+    #[test]
+    fn a_browsers_own_pages_are_known_in_every_browser() {
+        for u in [
+            "about:logins",
+            "about:preferences#privacy",
+            "about:addons",
+            "About:Config",
+            "about:newtab",
+            "chrome://settings/passwords",
+            "chrome://password-manager/passwords",
+            "edge://wallet/passwords",
+            "edge://settings/profiles",
+            "brave://settings",
+            "vivaldi://settings/all",
+            "opera://settings",
+            "chrome-extension://abcdefghijklmnop/popup.html",
+            "moz-extension://1234-5678/options.html",
+            "view-source:chrome://settings",
+            "https://passwords.google.com/",
+            "https://passwords.google.com/options?ep=1",
+            "devtools://devtools/x",
+        ] {
+            assert!(browser_page(u), "{u}");
+        }
+        for u in [
+            "about:blank",
+            "about:blank#x",
+            "https://example.com/about:logins",
+            "https://www.google.com/search?q=chrome://settings",
+            "http://127.0.0.1:8000/index.html",
+            "file:///C:/x/y.html",
+            "view-source:https://example.com/",
+            "https://passwords.google.com.evil.example/",
+            "",
+        ] {
+            assert!(!browser_page(u), "{u}");
+        }
+        for u in [
+            "chrome://browser/content/browser.xhtml",
+            "CHROME://browser/content/browser.xhtml",
+            "chrome-extension://mpognobbkildjkofajifpdfhcoklimli/browser.html",
+        ] {
+            assert!(browser_ui_doc(u), "{u}");
+        }
+        for u in ["chrome://settings/", "https://example.com/", "about:blank"] {
+            assert!(!browser_ui_doc(u), "{u}");
+        }
+    }
+
+    /// F1: the page a Firefox window shows is the largest Document that is not its own
+    /// interface, whatever its address. As built the page was the largest WEB Document, so
+    /// about:logins read as "" (or as a web frame inside about:addons) and the lent browser's
+    /// wall let it through.
+    #[test]
+    fn firefox_at_its_own_page_shows_that_page() {
+        let w = |v: &str, a: i64| (v.to_string(), a);
+        let logins = [
+            w("chrome://browser/content/browser.xhtml", 1_000_000),
+            w("about:logins", 600_000),
+        ];
+        assert_eq!(shown_page(&logins).as_deref(), Some("about:logins"));
+        assert!(browser_page(&shown_page(&logins).unwrap()));
+        assert_eq!(page_address(&logins), None, "the web-only reading");
+        let addons = [
+            w("chrome://browser/content/browser.xhtml", 1_000_000),
+            w("about:addons", 600_000),
+            w("https://discovery.addons.mozilla.org/", 200_000),
+        ];
+        assert_eq!(shown_page(&addons).as_deref(), Some("about:addons"));
+        let web = [
+            w("chrome://browser/content/browser.xhtml", 1_000_000),
+            w("chrome://devtools/content/framework/toolbox.xhtml", 900_000),
+            w("https://example.com/", 600_000),
+            w("https://ads.example/frame", 1000),
+        ];
+        assert_eq!(shown_page(&web).as_deref(), Some("https://example.com/"));
+        assert_eq!(
+            shown_page(&[w("chrome://browser/content/browser.xhtml", 9)]),
+            None
+        );
+        assert_eq!(shown_page(&[w("about:logins", 0)]), None, "not drawn");
+    }
+
+    /// R1: a window of the lent browser that has a page area but gives no address (a popup
+    /// whose page isn't found, an address bar not found, a tree not built yet) counts as at
+    /// its own page: as built it counted as a web page and the browser stayed lent. A window
+    /// with no page area (a menu, a tooltip) doesn't. R2: its new-tab or start page leaves the
+    /// browser lent.
+    #[test]
+    fn a_lent_window_that_cant_be_told_walls_and_a_new_tab_doesnt() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(lent_window_walls(&[], true), "can't tell: walled");
+        assert!(!lent_window_walls(&[], false), "a menu");
+        assert!(!lent_window_walls(&s(&["https://shop.example/"]), true));
+        assert!(!lent_window_walls(&s(&["https://a.b/", "a.b"]), true));
+        assert!(
+            lent_window_walls(&s(&["https://a.b/", "chrome://settings"]), true),
+            "on its way"
+        );
+        assert!(lent_window_walls(&s(&["about:logins"]), true));
+        for u in [
+            "chrome://newtab/",
+            "chrome://new-tab-page/",
+            "chrome://new-tab-page-third-party/",
+            // Chrome's new-tab page's own frames, as its window gives them
+            "chrome-untrusted://new-tab-page/one-google-bar?paramsencoded=",
+            "edge://newtab/",
+            "about:newtab",
+            "about:home",
+            "about:blank",
+            "about:privatebrowsing",
+            "brave://newtab/",
+            "vivaldi://startpage",
+            "opera://startpage/",
+        ] {
+            assert!(start_page(u) && !walls_lent_browser(u), "{u}");
+            assert!(!lent_window_walls(&s(&[u]), true), "{u}");
+        }
+        for u in [
+            "chrome://settings/",
+            "chrome://password-manager/passwords",
+            "edge://wallet",
+            "about:preferences",
+            "chrome://newtab-evil",
+            "chrome://history/?q=newtab",
+            "chrome://settings/newtab",
+            "chrome-untrusted://print/1",
+        ] {
+            assert!(!start_page(u) && walls_lent_browser(u), "{u}");
+        }
+    }
+
+    /// F2: the lent browser's frame items that lead to its own pages are known by name; a
+    /// page's link of the same name, and Edge's menu button, are not.
+    #[test]
+    fn the_frame_items_to_a_browsers_own_pages_are_known() {
+        for (n, k) in [
+            ("Settings", "MenuItem"),
+            ("Passwords", "MenuItem"),
+            ("Passwords and autofill", "MenuItem"),
+            ("Google Password Manager", "MenuItem"),
+            ("Extensions", "MenuItem"),
+            ("Manage Extensions", "MenuItem"),
+            ("Add-ons and themes", "MenuItem"),
+            ("History", "MenuItem"),
+            ("History (Ctrl+H)", "Button"),
+            ("History\tCtrl+H", "MenuItem"),
+            ("Downloads", "Button"),
+            ("Bookmark manager", "MenuItem"),
+            ("Wallet", "Button"),
+            ("Delete browsing data", "MenuItem"),
+        ] {
+            assert!(opens_browser_page_item(n, k), "{n}");
+        }
+        for (n, k) in [
+            ("Settings and more (Alt+F)", "Button"),
+            ("Settings", "Text"),
+            ("History of Rome", "MenuItem"),
+            ("New tab", "MenuItem"),
+            ("Customize and control Google Chrome", "Button"),
+        ] {
+            assert!(!opens_browser_page_item(n, k), "{n} {k}");
+        }
+    }
+
     /// A browser's developer tools are known by their page's address, their window's title and
     /// the menu items that open them; the frame's Close controls and Paste items by their names.
     #[test]
@@ -2982,6 +3398,12 @@ mod tests {
             "devtools://devtools/bundled/devtools_app.html",
             "DevTools://x",
             "chrome-devtools://devtools/x",
+            "chrome://devtools/content/framework/toolbox.xhtml",
+            "about:devtools-toolbox?type=tab",
+            "about:debugging#/runtime/this-firefox",
+            "chrome://inspect",
+            "edge://inspect/#devices",
+            "brave://inspect",
         ] {
             assert!(devtools_url(u), "{u}");
         }
@@ -2989,6 +3411,8 @@ mod tests {
             "https://devtools.example.com",
             "about:blank",
             "edge://settings",
+            "https://example.com/inspect",
+            "chrome://inspector-of-nothing",
             "",
         ] {
             assert!(!devtools_url(u), "{u}");
@@ -2997,6 +3421,10 @@ mod tests {
             "DevTools - x.com/home",
             "DevTools",
             "Developer Tools - https://a.b",
+            "Developer Tools \u{2014} Example \u{2014} https://a.b/",
+            "Browser Toolbox",
+            "Multiprocess Browser Toolbox",
+            "Browser Console",
         ] {
             assert!(devtools_title(t), "{t}");
         }
@@ -3013,6 +3441,11 @@ mod tests {
             ("Inspect", "MenuItem"),
             ("Web Developer Tools", "MenuItem"),
             ("Browser Console", "MenuItem"),
+            // Firefox's More tools menu
+            ("Remote Debugging", "MenuItem"),
+            ("Responsive Design Mode", "MenuItem"),
+            ("Browser Toolbox", "MenuItem"),
+            ("Multiprocess Browser Toolbox", "MenuItem"),
         ] {
             assert!(opens_devtools_item(n, k), "{n}");
         }

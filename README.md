@@ -85,9 +85,9 @@ everything themselves, such as games and canvases, are read with OCR and picture
 <tr>
 <td width="50%" valign="top">
 <img src="assets/icons/web.svg" width="44" alt=""><br>
-<b>The web as text</b><br>
-<code>web</code> drives a browser of clippy's own and reads pages as text with refs to click and
-fill. You sign in to a site yourself; the agent never sees the password.
+<b>Any browser, read as text</b><br>
+<code>web</code> drives a real browser of clippy's own: Edge, Chrome, Brave, Firefox or whichever
+you have. Pages come back as text with refs to click and fill. You sign in yourself, once.
 </td>
 <td width="50%" valign="top">
 <img src="assets/icons/asks.svg" width="44" alt=""><br>
@@ -158,6 +158,7 @@ clippy shows you what is going out and waits for your Yes.
 | Covered or minimized windows | Work | Do not | Not applicable |
 | Private windows kept from the model | Yes | Whatever is on screen is sent | Not applicable |
 | Asks you before a purchase or a post | Yes | Varies | Varies |
+| Browsers | Any on the PC: Edge, Chrome, Brave, Firefox and others | Whatever is on screen | Usually one |
 | Runs on | Windows | Varies | Anywhere |
 
 ## Install
@@ -258,7 +259,7 @@ Every tool is also a command: `clippy <tool> key=value ...`. `clippy help <tool>
 | `ocr` | Read text from pixels with Windows' own OCR, each line with its box |
 | `record` | Record a window or the screen to an MP4, with the app's own sound if asked |
 | `wait_for` | Wait for a window, a control or some text to appear or go |
-| `web` | clippy's own browser: open a page, read it as text, click, fill, upload a file |
+| `web` | A browser of clippy's own (any you have): open a page, read it as text, click, fill, upload a file |
 | `window` | Focus, minimize, maximize, restore, close or move a window; ask you to lend your own browser |
 | `input` | Pointer and key events for the few things `act` can't do. On your own screen it moves your pointer |
 | `clipboard` | Read or write the clipboard (your own screen only) |
@@ -349,19 +350,12 @@ ended pid 9372 (1 process(es))
   <sub>The same window as <code>clippy screenshot marks=true</code> sees it. It was never on the screen.</sub>
 </p>
 
-A web page comes back as text, with a ref for everything that can be pressed or filled:
+A web page comes back as text, with a ref for everything that can be pressed or filled. Here
+it is in Chrome, on the hidden desktop:
 
-```console
-> clippy web action=open url=https://example.com
-Example Domain
-https://example.com/
-lines 1-7 of 7 (the end)
-
-This domain is for use in documentation examples without needing permission. This is not a service; ...
-[Learn more](e48)
-
-> clippy web action=click ref=e48
-```
+<p align="center">
+  <img src="assets/web.gif" width="860" alt="A terminal runs clippy web commands: list the browsers on the PC, open a book shop in Chrome, read it as text, click a category and a book by ref, close the browser. Chrome runs on the hidden desktop and never appears on the user's screen.">
+</p>
 
 ## How it works
 
@@ -406,7 +400,7 @@ out of what the agent sees and puts you in front of the things that cost money.
   through clippy.
 - **Secrets on command lines** are masked in process lists.
 - **No telemetry.** clippy itself sends nothing anywhere. Its only connection is to the browser
-  it started, on this PC. That browser visits the sites the agent opens, as Edge does.
+  it started, on this PC. That browser visits the sites the agent opens, as any browser does.
 - **Cleans up.** Apps an agent started through the MCP server end when its session ends.
 
 > [!WARNING]
@@ -452,12 +446,20 @@ Measured on one desktop PC (Windows 11, release build).
 | Default picture size | at most 1568 px on the long edge and 1.15 MP, about 1,500 tokens |
 | `ocr` of a full window | about 0.15 s |
 | `launch` to first window | about 1.2 s |
+| `web` open, browser not yet running | about 2.7 s to the page as text |
+| `web` open, browser running | about 0.8 s for a full page, 2.2 s for a small one |
+| `web` read | 0.2 to 1.6 s: a page is read once it has stood still |
 | Recording a window at 5 fps | about 1% of the PC's CPU |
 
 ## Requirements
 
 - Windows 10 version 2004 or later, or Windows 11, on x64.
-- `web` uses Microsoft Edge, which comes with Windows 10 and 11.
+- `web` uses a browser you have: your default one when it is Chromium-based, else Edge, which
+  comes with Windows. `clippy browser` lists the ones found; `clippy browser chrome` picks one,
+  and an agent can name one for a call (`browser=chrome`). Supported: Edge, Chrome, Brave,
+  Vivaldi, Opera, Opera GX, Chromium, Arc, Yandex, Thorium, Whale, Firefox, LibreWolf, Waterfox,
+  Zen and Floorp. Edge and Chrome are tested live; the others are driven the way their family
+  (Chromium or Firefox) is. Firefox is used only when you name it, until it has been tried.
 - `ocr` uses the OCR languages installed in Windows.
 - `record` needs Media Foundation (on Windows N editions: the Media Feature Pack). An app's own
   sound needs Windows 11.
@@ -470,7 +472,6 @@ Planned, in rough order. Say what you need in [Discussions](https://github.com/t
 - `winget` and Scoop packages
 - Code-signed releases
 - ARM64 builds
-- `web` on Chrome, Brave and Firefox as well as Edge
 - A live view of the hidden desktop, to watch an agent work in a window of your own
 
 ## Build and test
@@ -518,6 +519,10 @@ ask for pictures with `clippy screenshot` and videos with `clippy record`.
 
 **Does the agent see my screen?** Only when it asks for `desktop=real` or you turned headless
 off, and never your private windows.
+
+**Which browsers work?** Any browser of the Chromium or Firefox family: Edge, Chrome, Brave,
+Vivaldi, Opera, Arc, Firefox, LibreWolf, Zen and others. clippy's browser gets a profile of its
+own for each, so your own browser's sign-ins and history stay out of it.
 
 **Which apps work?** Anything that exposes its controls to Windows works best: Win32, WinForms,
 WPF, WinUI, Electron and browsers. Apps that draw everything themselves (games, canvases, some Qt

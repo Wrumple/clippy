@@ -726,6 +726,16 @@ fn says_beside_buttons(parent: &Node, kids: &[Node]) -> bool {
 /// What a web page says an element is, beyond its control type.
 const PAGE_PROPS: &[UIA_PROPERTY_ID] = &[UIA_AriaRolePropertyId, UIA_HeadingLevelPropertyId];
 
+/// Where an element of a browser window is ([`Uia::page_of_checked`]).
+pub enum PageOf {
+    /// In a page at this address ("" for a page with no address).
+    Page(String),
+    /// In the browser's own frame (its tab strip, title bar, menus), in no page.
+    Frame,
+    /// It can't be told.
+    Unknown,
+}
+
 /// One element of a page walk ([`Uia::page`]): how deep it sits under the walk's root, its
 /// ARIA role (Chromium fills it in for plain HTML too) and its heading level (1-9, 0 = none).
 pub struct PageNode {
@@ -1080,8 +1090,13 @@ impl Uia {
                 .ok()
                 .map(|el| Node::read(el, true))
         };
-        // a docked pane of the browser's developer tools is a Document too: never the page
-        let tools = |n: &Node| n.value.as_deref().is_some_and(crate::gate::devtools_url);
+        // a docked pane of the browser's developer tools is a Document too: never the page; nor
+        // is the browser's own window drawn as a document (Firefox's, Vivaldi's)
+        let tools = |n: &Node| {
+            n.value
+                .as_deref()
+                .is_some_and(|v| crate::gate::devtools_url(v) || crate::gate::browser_ui_doc(v))
+        };
         if let (Some(n), Some(p)) = (&first, place)
             && !tools(n)
             && area(n.rect.intersect(&p)) * 10 >= area(p) * 6
@@ -1111,6 +1126,53 @@ impl Uia {
         }
     }
 
+    /// The address of the page browser window `top` shows (`win`: its element), as `web read`
+    /// takes it: its page Document's value (Firefox: the largest Document that is not its own
+    /// interface, `gate::shown_page`). None when no page is there yet.
+    pub fn shown_page_address(&self, win: &IUIAutomationElement, top: HWND) -> Option<String> {
+        if crate::win::class_of(top) != "MozillaWindowClass" {
+            return self
+                .page_doc(win, crate::win::page_rect(top))
+                .and_then(|d| d.value);
+        }
+        // Firefox's own window is a Document too (chrome://browser/...)
+        let docs = self
+            .find(
+                win,
+                &Private::default(),
+                None,
+                Some(UIA_DocumentControlTypeId.0),
+                None,
+                None,
+                false,
+                64,
+            )
+            .unwrap_or_default();
+        let found: Vec<(String, i64)> = docs
+            .into_iter()
+            .filter_map(|d| {
+                let area = i64::from(d.rect.w().max(0)) * i64::from(d.rect.h().max(0));
+                d.value.map(|v| (v, area))
+            })
+            .collect();
+        crate::gate::shown_page(&found)
+    }
+
+    /// The addresses browser window `top` (`win`: its element) shows: its page's, and its
+    /// address bar's (a page on its way there). Empty ones are left out: none at all is a
+    /// window that can't be told (`gate::lent_window_walls`).
+    pub fn shown_addresses(&self, win: &IUIAutomationElement, top: HWND) -> Vec<String> {
+        let bar = self
+            .address_bar(win)
+            .and_then(|b| self.current(&b).ok())
+            .and_then(|n| n.value);
+        [self.shown_page_address(win, top), bar]
+            .into_iter()
+            .flatten()
+            .filter(|a| !a.trim().is_empty())
+            .collect()
+    }
+
     /// Whether a page's Document says it is still loading (ARIA `busy`).
     pub fn busy(&self, doc: &IUIAutomationElement) -> bool {
         // SAFETY: one current property read.
@@ -1120,7 +1182,9 @@ impl Uia {
         }
     }
 
-    /// A Chromium browser's address bar (its class is the same in every language).
+    /// A browser's address bar, by what is the same in every language: Chromium's Edit of class
+    /// `OmniboxViewViews`, Firefox's Edit with the automation id `urlbar-input` (`urlbar` in
+    /// older ones).
     pub fn address_bar(&self, win: &IUIAutomationElement) -> Option<IUIAutomationElement> {
         // SAFETY: UIA calls bounded by the timeouts set in `new`.
         unsafe {
@@ -1135,8 +1199,22 @@ impl Uia {
                     &VARIANT::from(BSTR::from("OmniboxViewViews")),
                 )
                 .ok()?;
-            let both = self.a.CreateAndCondition(&edit, &class).ok()?;
-            win.FindFirst(TreeScope_Descendants, &both).ok()
+            let ids = ["urlbar-input", "urlbar"].map(|id| {
+                self.a
+                    .CreatePropertyCondition(
+                        UIA_AutomationIdPropertyId,
+                        &VARIANT::from(BSTR::from(id)),
+                    )
+                    .ok()
+            });
+            let mut any = class;
+            for id in ids.into_iter().flatten() {
+                any = self.a.CreateOrCondition(&any, &id).ok()?;
+            }
+            let both = self.a.CreateAndCondition(&edit, &any).ok()?;
+            let bar = win.FindFirst(TreeScope_Descendants, &both).ok()?;
+            // a page's own box with that id is no address bar: the bar is the frame's
+            self.page_of(&bar).is_none().then_some(bar)
         }
     }
 
@@ -1631,7 +1709,10 @@ impl Uia {
 
     /// The element of window `win` its keyboard focus is on. A browser's page keeps a focus of
     /// its own whether or not its window is in front (on a hidden desktop it never is, and
-    /// [`Self::focused`] there is whatever the owner is typing into).
+    /// [`Self::focused`] there is whatever the owner is typing into). A browser whose toolbar is
+    /// a web view of its own (Chromium 156's WebUI toolbar: a Group in the frame, not a page)
+    /// reports that view's root as focused whatever has the focus: it is passed over, so the
+    /// page's own focus, after it in the tree, is the answer.
     pub fn focused_in(&self, win: &IUIAutomationElement) -> Option<Node> {
         // SAFETY: UIA calls bounded by the timeouts set in `new`.
         unsafe {
@@ -1639,11 +1720,32 @@ impl Uia {
                 .a
                 .CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true))
                 .ok()?;
-            let el = win
-                .FindFirstBuildCache(TreeScope_Descendants, &c, &self.req_elem)
+            let first = Node::read(
+                win.FindFirstBuildCache(TreeScope_Descendants, &c, &self.req_elem)
+                    .ok()?,
+                true,
+            );
+            if !self.toolbar_view(&first) {
+                return Some(first);
+            }
+            // only then is every focused element asked for (a walk of the whole window)
+            let all = win
+                .FindAllBuildCache(TreeScope_Descendants, &c, &self.req_elem)
                 .ok()?;
-            Some(Node::read(el, true))
+            let next = (0..all.Length().unwrap_or(0))
+                .filter_map(|i| all.GetElement(i).ok())
+                .map(|el| Node::read(el, true))
+                .find(|f| !self.toolbar_view(f));
+            Some(next.unwrap_or(first))
         }
+    }
+
+    /// Whether a focused element is the root of a web view of the browser's own toolbar
+    /// (Chromium 156's WebUI toolbar): a Group with text, in no page ([`Self::focused_in`]).
+    fn toolbar_view(&self, f: &Node) -> bool {
+        f.ctype == UIA_GroupControlTypeId.0
+            && f.has_text
+            && matches!(self.page_of_checked(&f.el), PageOf::Frame)
     }
 
     /// Whether `inner` is `outer` or an element inside it (up the raw tree, 32 levels at most).
@@ -1771,19 +1873,50 @@ impl Uia {
 
     /// The address of the page (the nearest Document above it, its value) that holds `el`, and
     /// whether `el` is in a page at all: None for a browser's own frame (its tab strip, title
-    /// bar, menus), Some("") for a page with no address.
+    /// bar, menus: in Firefox and Vivaldi a Document of the browser's own,
+    /// `gate::browser_ui_doc`), Some("") for a page with no address.
     pub fn page_of(&self, el: &IUIAutomationElement) -> Option<String> {
+        match self.page_of_checked(el) {
+            PageOf::Page(v) => Some(v),
+            PageOf::Frame | PageOf::Unknown => None,
+        }
+    }
+
+    /// [`Self::page_of`], telling "in no page" from "can't be told" (a UI Automation call
+    /// failed on the way up, or no Document or top came in 80 levels). Where it decides whether
+    /// a press or typing may go on, "can't be told" is a no.
+    pub fn page_of_checked(&self, el: &IUIAutomationElement) -> PageOf {
         // SAFETY: UIA calls on a live element, bounded by the timeouts set in `new`.
         unsafe {
-            let walker = self.a.RawViewWalker().ok()?;
+            let (Ok(walker), Ok(top)) = (self.a.RawViewWalker(), self.a.GetRootElement()) else {
+                return PageOf::Unknown;
+            };
             let mut at = el.clone();
             for _ in 0..80 {
-                if at.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
-                    return Some(self.current(&at).ok()?.value.unwrap_or_default());
+                let Ok(t) = at.CurrentControlType() else {
+                    return PageOf::Unknown;
+                };
+                if t == UIA_DocumentControlTypeId {
+                    let Ok(n) = self.current(&at) else {
+                        return PageOf::Unknown;
+                    };
+                    let v = n.value.unwrap_or_default();
+                    return if crate::gate::browser_ui_doc(&v) {
+                        PageOf::Frame
+                    } else {
+                        PageOf::Page(v)
+                    };
                 }
-                at = walker.GetParentElement(&at).ok()?;
+                match walker.GetParentElement(&at) {
+                    Ok(up) => at = up,
+                    // no parent: the top (the desktop) was reached with no page on the way
+                    Err(_) if self.a.CompareElements(&at, &top).is_ok_and(|s| s.as_bool()) => {
+                        return PageOf::Frame;
+                    }
+                    Err(_) => return PageOf::Unknown,
+                }
             }
-            None
+            PageOf::Unknown
         }
     }
 
