@@ -40,7 +40,7 @@ Climb only as far as the task needs. Each rung is cheaper and more exact than th
 
 ## Web pages and shopping: `web`
 
-`web` is clippy's own browser read as TEXT. Use it for any site; `ui_tree` of a shop page costs ten times the tokens. It works in any browser on the PC (Edge, Chrome, Brave, Vivaldi, Opera, Firefox and their kin): the owner's `clippy browser` setting picks it (auto: the PC's default Chromium browser; Firefox only when named), and `web action=open url=... browser=chrome` (a name, never a path) starts that one when none runs. Firefox's picture is its window's own. While the owner's lent browser shows one of its own pages (settings, passwords), every tool treats it as private; `web action=open window=...` still opens a new tab.
+`web` is clippy's own browser read as TEXT. Use it for any site; `ui_tree` of a shop page costs ten times the tokens. It works in any browser on the PC (Edge, Chrome, Brave, Vivaldi, Opera, Firefox and their kin): the owner's `clippy browser` setting picks it (auto: the PC's default browser, Firefox too), and `web action=open url=... browser=chrome` (a name, never a path) starts that one when none runs. Firefox's picture is its window's own. While the owner's lent browser shows one of its own pages (settings, passwords), every tool treats it as private; `web action=open window=...` still opens a new tab.
 
 - `web action=open url=...` goes there and reads: `## heading`, `[link](e12)`, `[button: Add to Cart](e13)`, `[edit: Search](e14)`. A read says where it stopped: `web action=read from=41`. `click ref=e13`, `fill ref=e14 value="..." submit=true`, `more`, `back`, `tabs`, `close`.
 - A browser's address bar is not typed into: go to a page with `web action=open url=...`.

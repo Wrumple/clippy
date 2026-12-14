@@ -585,11 +585,14 @@ pub(super) fn screen_image(r: Rect) -> Result<(Image, usize), String> {
         return Err(why);
     }
     // a copy that failed is said by its cause, read now (the session may have locked between)
-    let taken = take(&mut RealScreen(r), &memory_here(), r, true)
-        .map_err(|raw| match raw.strip_prefix("screen copy: ") {
-            Some(raw) => crate::lockstate::screen_copy_failed(win::state(), raw, win::remote_session()),
+    let taken = take(&mut RealScreen(r), &memory_here(), r, true).map_err(|raw| {
+        match raw.strip_prefix("screen copy: ") {
+            Some(raw) => {
+                crate::lockstate::screen_copy_failed(win::state(), raw, win::remote_session())
+            }
             None => raw,
-        })?;
+        }
+    })?;
     match taken {
         Taken::Pic(img, n) => Ok((img, n)),
         Taken::Moving => Err(KEPT_MOVING.into()),
@@ -769,9 +772,14 @@ fn window_pic_in(w: &Win, exact: bool, recording: bool) -> Result<Option<Pic>, S
             let state = win::state();
             if state != crate::lockstate::State::Unlocked {
                 // no screen to stand in (locked, disconnected, a saver, the secure desktop)
-                return match composed(format!("the window as Windows composes it (the session is {}: no screen copy)", state.word())) {
+                return match composed(format!(
+                    "the window as Windows composes it (the session is {}: no screen copy)",
+                    state.word()
+                )) {
                     Ok(p) => Ok(Some(p)),
-                    Err(_) if win::runs_elevated(w.pid) == Some(true) => Err(crate::lockstate::elevated(&named)),
+                    Err(_) if win::runs_elevated(w.pid) == Some(true) => {
+                        Err(crate::lockstate::elevated(&named))
+                    }
                     Err(why) => Err(crate::lockstate::window_picture_failed(state, &why)),
                 };
             }
@@ -781,11 +789,17 @@ fn window_pic_in(w: &Win, exact: bool, recording: bool) -> Result<Option<Pic>, S
                 // the screen refused (a Remote Desktop window minimized, a lock just now): the
                 // window as Windows composes it, else why not, by its cause
                 Err(e) => {
-                    return match composed("the window as Windows composes it (the screen could not be copied)".into()) {
+                    return match composed(
+                        "the window as Windows composes it (the screen could not be copied)".into(),
+                    ) {
                         Ok(p) => Ok(Some(p)),
                         // UIPI, not a lock: an administrator's window refuses this program
-                        Err(_) if win::runs_elevated(w.pid) == Some(true) => Err(format!("{} ({e})", crate::lockstate::elevated(&named))),
-                        Err(why) => Err(format!("{e} The window drew nothing of itself, and Windows' window capture gave nothing either ({why})")),
+                        Err(_) if win::runs_elevated(w.pid) == Some(true) => {
+                            Err(format!("{} ({e})", crate::lockstate::elevated(&named)))
+                        }
+                        Err(why) => Err(format!(
+                            "{e} The window drew nothing of itself, and Windows' window capture gave nothing either ({why})"
+                        )),
                     };
                 }
             };

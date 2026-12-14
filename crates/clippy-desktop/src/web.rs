@@ -4,8 +4,8 @@
 //! Arc, Yandex, Thorium, Whale) or the Firefox family (Firefox, LibreWolf, Waterfox, Zen,
 //! Floorp): the owner's setting (`<program> browser <name|path|auto>`, `browser.rs`; `auto` is
 //! Edge while clippy's Edge profile exists and the owner never chose, else the PC's default
-//! browser for https when it is a Chromium one, else Edge; a Firefox is named), or the one a
-//! call names (`open browser=<name>`, a name only) when none runs yet. One runs at a time (two
+//! browser for https, Firefox too, else Edge), or the one a call names (`open browser=<name>`,
+//! a name only) when none runs yet. One runs at a time (two
 //! running are named, and neither is driven). Each browser has a profile folder of its own
 //! (`<settings folder>\browser-<key>`: Edge's is `browser-msedge`), the same for `launch`.
 //!
@@ -25,8 +25,12 @@
 //! is posted, links and buttons are pressed through UI Automation, Back and Reload are Windows'
 //! own app commands. None of that needs the DevTools port, and all of it is the same in both
 //! families: the window (`Chrome_WidgetWin_*`, Firefox's `MozillaWindowClass`), its address bar
-//! (Chromium's omnibox, Firefox's URL bar), its page (the Document that is not the browser's
-//! own interface), its tabs (the TabItems above the page) and the file dialog its page opens.
+//! (Chromium's omnibox, Firefox's URL bar: a ComboBox since Firefox 13x), its page (the
+//! Document that is not the browser's own interface; Firefox keeps its other tabs' Documents
+//! there, off the screen), its tabs (the TabItems above the page) and the file dialog its page
+//! opens. Where Firefox says less: its page says no `busy` (its Stop button does), no box says
+//! it holds lines (an empty box is typed), and a list item's words are its name only
+//! (`Opts::named_items`). Tried live on Firefox 162 (`firefox_is_driven_own_and_lent_as_chrome_is`).
 //!
 //! The DevTools port (Chromium only) is there for one thing: a LIVE picture of the page on the
 //! hidden desktop (Windows does not redraw a Chromium window there; `cdp.rs` asks the browser
@@ -35,7 +39,8 @@
 //! account, can drive it, with the sites the owner signed it in to and without the purchase
 //! question. So it is the owner's setting (`<program> devtools on|off`, on by default): off, the
 //! browser is started with no port, everything here works the same, and a picture of the page
-//! is a still. Firefox is started with none: its page's picture is its window's own.
+//! is a still. Firefox is started with none, and drawn without the graphics card (its
+//! `user.js`): its window's own picture is live on the hidden desktop.
 //! `web action=close` ends the browser, and so does the end of the MCP session that started it
 //! (from the command line it runs until `web action=close`). The owner's own sign-in browser
 //! (`action=owner`) never has a port.
@@ -219,6 +224,18 @@ fn browser_procs() -> Vec<(u32, u64, String)> {
 fn browser_pids() -> Vec<(u32, u64)> {
     pids_of(&browser_procs())
 }
+
+/// Whether one of clippy's browsers runs on its profile folder `folder`.
+pub(crate) fn runs_on(folder: &str) -> bool {
+    key_of_folder(folder, &profile_base())
+        .is_some_and(|key| browser_procs().iter().any(|(.., k)| *k == key))
+}
+
+/// What `launch` says of a Firefox started again on clippy's profile folder while one runs
+/// there: Firefox hands nothing to the copy running (it runs with -no-remote), and the second
+/// one only shows "Firefox is already running, but is not responding" with a Close Firefox
+/// button that ends the first.
+pub const GECKO_RUNNING: &str = "not started: clippy's Firefox is already running on that profile folder, and a second Firefox there only asks to close the first. web action=open url=... opens a page in it (web action=close ends it)";
 
 fn pids_of(procs: &[(u32, u64, String)]) -> Vec<(u32, u64)> {
     procs.iter().map(|(p, b, _)| (*p, *b)).collect()
@@ -454,6 +471,7 @@ fn settle(u: &Uia, h: HWND, was: Option<&str>, max: Duration) -> Result<uia::Nod
     let mut last: Option<uia::Node> = None;
     let mut sig: Option<(String, String)> = None;
     let mut same = 0;
+    let gecko = win::class_of(h) == "MozillaWindowClass";
     loop {
         let root = u.window(h)?;
         if let Some(doc) = u.page_doc(&root, win::page_rect(h)) {
@@ -461,8 +479,10 @@ fn settle(u: &Uia, h: HWND, was: Option<&str>, max: Duration) -> Result<uia::Nod
             let moved =
                 was.is_none_or(|w| w != url) || start.elapsed() > Duration::from_millis(2500);
             let blank = url.is_empty() || url == "about:blank";
-            let ready =
-                moved && (!blank || start.elapsed() > Duration::from_secs(4)) && !u.busy(&doc.el);
+            let ready = moved
+                && (!blank || start.elapsed() > Duration::from_secs(4))
+                && !u.busy(&doc.el)
+                && !(gecko && u.gecko_loading(&root));
             let now = (url, doc.name.clone());
             if ready && sig.as_ref() == Some(&now) {
                 same += 1;
@@ -550,6 +570,7 @@ fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -
         all: arg_bool(a, "all").unwrap_or(false),
         urls: arg_bool(a, "urls").unwrap_or(false),
         images: false,
+        named_items: win::class_of(w.h()) == "MozillaWindowClass",
     };
     let part = match arg_str(a, "root") {
         Some(r) => {
@@ -1742,25 +1763,39 @@ fn choose(
         || crate::hinput::dialog_box(hd, 1148),
     )
     .ok_or("the file dialog's File name box wasn't found: cancelled")?;
-    let put = |text: &str| -> Result<(), String> {
-        crate::hinput::set_text_waiting(name_box, text, 10_000)
-            .map_err(|e| format!("the file dialog's File name box: {e}"))?;
-        crate::hinput::post_command(hd, 1).map_err(|e| format!("the file dialog's Open: {e}"))
-    };
-    match files {
-        [(path, _)] => put(&path.display().to_string())?,
+    let entry = match files {
+        [(path, _)] => path.display().to_string(),
         // several: each by its full path, quoted, in one entry: no name is typed against a
         // folder the dialog happens to show
-        many => put(&many_entry(many))?,
-    }
-    let gone = crate::wait::until(
-        Duration::from_secs(5),
-        Duration::from_millis(30),
-        Some(Duration::from_millis(100)),
-        || (!win::is_window(hd) || !win::visible(hd)).then_some(()),
-    );
-    if gone.is_some() {
-        return Ok(());
+        many => many_entry(many),
+    };
+    crate::hinput::set_text_waiting(name_box, &entry, 10_000)
+        .map_err(|e| format!("the file dialog's File name box: {e}"))?;
+    // Open, pressed again (every 1.5 s, for 5 s) while the dialog stays with nothing in front
+    // of it: a dialog its process has only just shown may not hear the first press (Firefox
+    // starts a process for each file dialog: its first Open went unheard, the second chose the
+    // file). A message the dialog shows (no such file) stops the presses
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        crate::hinput::post_command(hd, 1).map_err(|e| format!("the file dialog's Open: {e}"))?;
+        let left = until.saturating_duration_since(Instant::now());
+        let gone = crate::wait::until(
+            left.min(Duration::from_millis(1500)),
+            Duration::from_millis(30),
+            Some(Duration::from_millis(100)),
+            || (!win::is_window(hd) || !win::visible(hd)).then_some(()),
+        );
+        if gone.is_some() {
+            return Ok(());
+        }
+        // SAFETY: a pure query.
+        let open = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hd) };
+        if Instant::now() >= until
+            || !open.as_bool()
+            || guard.new_ones().iter().any(|h| *h != dialog)
+        {
+            break;
+        }
     }
     // it stayed: what its message says (a window of the browser's in front of it)
     let u = ctx.uia()?;
@@ -2843,6 +2878,389 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         let t = ok(&mut ctx, json!({"action": "close", "everywhere": true}));
         assert!(t.contains("closed"), "{t}");
         assert!(browser_procs().is_empty(), "both ended");
+    }
+
+    /// Firefox as clippy's browser (`browser=firefox`: an installed one, or the unpacked copy
+    /// CLIPPY_TEST_FIREFOX names), then lent as the owner's: every web action works in it as in
+    /// Chrome and Edge (a rich editor and a caption typed, an upload through Firefox's own file
+    /// dialog, links, back, reload, a new tab, tabs), its first start shows only the page asked
+    /// for, its own pages (about:logins, about:preferences, ...) are walled when lent and its
+    /// new-tab page is not, its closing and DevTools keys are refused, and the owner's line
+    /// (`web action=owner`, started here on the test's hidden desktop) loads the page.
+    #[test]
+    fn firefox_is_driven_own_and_lent_as_chrome_is() {
+        if !crate::live_test::live_desktop("web firefox live") {
+            return;
+        }
+        let Ok(ff) = crate::browser::parse("firefox") else {
+            eprintln!(
+                "web firefox live: skipped (no Firefox: install one, or name an unpacked copy's firefox.exe in CLIPPY_TEST_FIREFOX)"
+            );
+            return;
+        };
+        let _one = crate::live_test::serial();
+        crate::util::process_setup();
+        let pid = std::process::id();
+        let desk = crate::desktop::Desk::create(D).expect("the test's desktop");
+        let dir = std::env::temp_dir().join(format!("clippy-web-firefox-{pid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _tidy = Tidy(dir.clone());
+        let file = |name: &str| {
+            format!(
+                "file:///{}",
+                dir.join(name).display().to_string().replace('\\', "/")
+            )
+        };
+        std::fs::write(dir.join("page.html"), PAGE).unwrap();
+        std::fs::write(
+            dir.join("one.html"),
+            "<!doctype html><title>One</title><h1>Page one</h1><input aria-label=\"Name\"><a href=\"two.html\">To two</a> <a href=\"two.html\" target=\"_blank\">Two in a new tab</a>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("two.html"),
+            "<!doctype html><title>Two</title><h1>Page two</h1>",
+        )
+        .unwrap();
+        let mut ctx = Ctx::new(false);
+        let t0 = Instant::now();
+        let t = ok(
+            &mut ctx,
+            json!({"action": "open", "url": file("page.html"), "browser": "firefox"}),
+        );
+        eprintln!(
+            "web firefox live: cold open {} ms",
+            t0.elapsed().as_millis()
+        );
+        assert!(t.contains("Compose"), "{t}");
+        let (hwnd, bpid) = crate::desktop::on_desktop(D, || {
+            let w = window_here(&private::scan()).expect("Firefox's window");
+            (w.hwnd, w.pid)
+        })
+        .unwrap();
+        let exe = private::image_path(bpid)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert_eq!(exe, ff.path.to_string_lossy().to_ascii_lowercase());
+        // its first start shows the page asked for and nothing else (no welcome, privacy
+        // notice or what's new tab)
+        let t = ok(&mut ctx, json!({"action": "tabs"}));
+        assert!(t.starts_with("1 tab(s)"), "a first start: {t}");
+        let t = ok(&mut ctx, json!({"action": "read"}));
+        let ed = ref_on(&t, "Post text");
+        let ta = ref_on(&t, "Caption");
+        let photo = ref_on(&t, "Add photo");
+        let video = ref_on(&t, "Upload a video");
+        let post = ref_on(&t, "button: Post]");
+        let posts = ref_on(&t, "button: Posts");
+        // a rich editor and a caption are typed into, as a person types
+        let t = ok(
+            &mut ctx,
+            json!({"action": "fill", "ref": ed, "value": "Hello world"}),
+        );
+        assert_eq!(t, "typed 11 characters");
+        if !logged(&mut ctx, "ed input trusted true") {
+            panic!("the page: {}", ok(&mut ctx, json!({"action": "read"})));
+        }
+        assert!(!seen(&mut ctx, "trusted false"));
+        assert_eq!(holds(&mut ctx, &ed), "Hello world");
+        let t = ok(
+            &mut ctx,
+            json!({"action": "fill", "ref": ta, "value": "a caption"}),
+        );
+        assert_eq!(t, "typed 9 characters");
+        assert!(logged(&mut ctx, "ta input trusted true"));
+        // Post asks the owner (the test's no); a tab named Posts is pressed
+        let (t, e) = go(&mut ctx, json!({"action": "click", "ref": post}));
+        assert!(e && t.contains("asked (test): Post this as you"), "{t}");
+        assert!(!seen(&mut ctx, "POSTED"), "the Post button heard the press");
+        let t = ok(&mut ctx, json!({"action": "click", "ref": posts}));
+        assert!(!t.contains("asked"), "{t}");
+        assert!(logged(&mut ctx, "posts tab"));
+        // uploads: a missing file and the owner's no are refused, nothing pressed
+        let (t, e) = go(
+            &mut ctx,
+            json!({"action": "upload", "ref": photo, "file": dir.join("gone.jpg").display().to_string()}),
+        );
+        assert!(e && t.contains("no such file"), "{t}");
+        let no = dir.join(format!("no-{pid}.jpg"));
+        std::fs::write(&no, b"12345").unwrap();
+        let (t, e) = go(
+            &mut ctx,
+            json!({"action": "upload", "ref": photo, "file": no.display().to_string()}),
+        );
+        assert!(e && t.contains("asked (test): Upload this file"), "{t}");
+        assert!(!seen(&mut ctx, "f files"), "a no pressed the picker");
+        // Firefox's file dialog, opened by hand, takes no name and no Open; Cancel works
+        hand_route_is_refused(&mut ctx, &photo, &no);
+        assert!(
+            !seen(&mut ctx, "f files"),
+            "a file reached the page by hand"
+        );
+        // the owner's yes: through Firefox's file dialog, one file, then two
+        let yes = format!("yes-{pid}");
+        crate::gate::TEST_YES_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(yes.clone());
+        let one = dir.join(format!("{yes}-a.jpg"));
+        let two = dir.join(format!("{yes}-b.jpg"));
+        std::fs::write(&one, b"12345").unwrap();
+        std::fs::write(&two, b"123").unwrap();
+        let t = ok(
+            &mut ctx,
+            json!({"action": "upload", "ref": photo, "file": one.display().to_string()}),
+        );
+        assert!(t.starts_with(&format!("Chose {yes}-a.jpg")), "{t}");
+        assert!(logged(&mut ctx, &format!("f files {yes}-a.jpg 5")));
+        let t = ok(
+            &mut ctx,
+            json!({"action": "upload", "ref": video, "files": [one.display().to_string(), two.display().to_string()]}),
+        );
+        assert!(t.contains("Chose"), "{t}");
+        assert!(logged(&mut ctx, &format!("{yes}-b.jpg 3")), "several files");
+        let (t, e) = go(
+            &mut ctx,
+            json!({"action": "upload", "ref": posts, "file": one.display().to_string()}),
+        );
+        assert!(e && t.contains("opened no file dialog"), "{t}");
+        let left = crate::desktop::on_desktop(D, || dialogs_of(&browser_tree(bpid))).unwrap();
+        assert!(left.is_empty(), "a file dialog was left open: {left:?}");
+        // warm open, a link, back, reload
+        let t0 = Instant::now();
+        let t = ok(&mut ctx, json!({"action": "open", "url": file("one.html")}));
+        eprintln!(
+            "web firefox live: warm open {} ms",
+            t0.elapsed().as_millis()
+        );
+        assert!(t.contains("Page one"), "{t}");
+        let t = ok(
+            &mut ctx,
+            json!({"action": "click", "ref": ref_on(&t, "[To two]")}),
+        );
+        assert!(t.contains("Page two"), "link: {t}");
+        let t = ok(&mut ctx, json!({"action": "back"}));
+        assert!(t.contains("Page one"), "back: {t}");
+        let t = ok(&mut ctx, json!({"action": "reload"}));
+        assert!(t.contains("Page one"), "reload: {t}");
+        // a link that opens a new tab: that tab is read; tabs, a tab by number, close_tab
+        let t = ok(
+            &mut ctx,
+            json!({"action": "click", "ref": ref_on(&t, "Two in a new tab")}),
+        );
+        assert!(t.contains("Page two"), "the new tab is read: {t}");
+        let t = ok(&mut ctx, json!({"action": "tabs"}));
+        assert!(
+            t.starts_with("2 tab(s)") && t.contains("2. Two  (showing)"),
+            "{t}"
+        );
+        let t = ok(&mut ctx, json!({"action": "tab", "to": 1}));
+        assert!(t.contains("Page one"), "tab 1: {t}");
+        let t = ok(&mut ctx, json!({"action": "tab", "to": "Two"}));
+        assert!(t.contains("Page two"), "tab Two: {t}");
+        let t = ok(&mut ctx, json!({"action": "close_tab"}));
+        assert!(t.contains("Page one"), "close_tab: {t}");
+        // the same Firefox started again (launch puts it on the same profile folder) is not
+        // started: it would only ask to close this one
+        let a = json!({"command": format!("\"{}\" {}", ff.path.display(), file("two.html")), "desktop": D});
+        let r = tools::call(&mut ctx, "launch", a);
+        let t = tools::text_of(&r);
+        assert!(r.error && t == GECKO_RUNNING, "a second Firefox: {t}");
+        let t = ok(&mut ctx, json!({"action": "tabs"}));
+        assert!(t.starts_with("1 tab(s)"), "{t}");
+        // its picture on the hidden desktop
+        let a = json!({"window": crate::util::hwnd_hex(hwnd), "desktop": D});
+        let r = tools::call(&mut ctx, "screenshot", a);
+        let shot = tools::text_of(&r);
+        assert!(!r.error, "{shot}");
+        eprintln!(
+            "web firefox live: picture: {}",
+            shot.lines().find(|l| l.contains("PNG")).unwrap_or(&shot)
+        );
+
+        // lent: the owner's own Firefox (a test's stand-in for their profile)
+        let win = crate::util::hwnd_hex(hwnd);
+        let owners = || {
+            crate::private::TEST_OWNERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        owners().push((bpid, browser_tree(bpid), true));
+        let t = ok(&mut ctx, json!({"action": "read", "window": win}));
+        assert!(t.contains("Page one"), "lent: {t}");
+        let t = ok(
+            &mut ctx,
+            json!({"action": "fill", "window": win, "ref": ref_on(&t, "Name"), "value": "x"}),
+        );
+        assert!(!t.is_empty(), "{t}");
+        // its closing and DevTools keys, and its tab's Close
+        for (keys, want) in [
+            ("ctrl+w", crate::grant::THEIRS),
+            ("ctrl+shift+w", crate::grant::THEIRS),
+            ("ctrl+shift+q", crate::grant::THEIRS),
+            ("Alt+F4", crate::grant::THEIRS),
+            ("ctrl+shift+n", crate::grant::THEIRS),
+            ("f12", crate::gate::DEVTOOLS),
+            ("ctrl+shift+i", crate::gate::DEVTOOLS),
+            ("ctrl+shift+k", crate::gate::DEVTOOLS),
+            ("ctrl+shift+j", crate::gate::DEVTOOLS),
+            ("ctrl+alt+shift+i", crate::gate::DEVTOOLS),
+        ] {
+            let a = json!({"window": win, "action": "keys", "keys": [keys], "desktop": D});
+            let r = tools::call(&mut ctx, "input", a);
+            let t = tools::text_of(&r);
+            assert!(r.error && t == want, "{keys}: {t}");
+        }
+        let (t, e) = go(&mut ctx, json!({"action": "close_tab", "window": win}));
+        assert!(e && t.contains("never closes"), "{t}");
+        // its own pages: walled, the refusal naming the window; its new-tab page is not
+        let t0 = Instant::now();
+        for own in [
+            "about:logins",
+            "about:preferences",
+            "about:addons",
+            "about:config",
+            "about:debugging",
+        ] {
+            let gone_to = crate::desktop::on_desktop(D, || -> Result<(), String> {
+                let u = Uia::new()?;
+                let w = win::resolve(&json!(win), &private::Private::default())?;
+                super::go(&u, &w, own)
+            })
+            .unwrap();
+            gone_to.unwrap_or_else(|e| panic!("Firefox to {own}: {e}"));
+            // walled as soon as the window shows it (about:debugging is the developer tools'
+            // own page, no page clippy reads: its address bar says where it is)
+            let t1 = Instant::now();
+            loop {
+                let at = crate::desktop::on_desktop(D, || -> Vec<String> {
+                    Uia::new()
+                        .and_then(|u| {
+                            Ok(u.shown_addresses(
+                                &u.window(HWND(hwnd as *mut _))?,
+                                HWND(hwnd as *mut _),
+                            ))
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+                if at.iter().any(|a| a.starts_with(own)) && private::scan().own_page.contains(&bpid)
+                {
+                    break;
+                }
+                assert!(
+                    t1.elapsed() < Duration::from_secs(12),
+                    "{own}: not walled (shows {at:?})"
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            for (tool, a) in [
+                ("web", json!({"action": "read", "window": win})),
+                ("ui_tree", json!({"window": win})),
+                ("find_elements", json!({"window": win, "type": "Document"})),
+                ("screenshot", json!({"window": win})),
+                ("ocr", json!({"window": win})),
+                (
+                    "wait_for",
+                    json!({"text": "Nothing like this", "in": win, "timeout_ms": 1000}),
+                ),
+            ] {
+                let mut a = a;
+                a["desktop"] = json!(D);
+                let t2 = Instant::now();
+                let r = tools::call(&mut ctx, tool, a.clone());
+                let t = tools::text_of(&r);
+                assert!(
+                    r.error && t.contains("own pages") && t.contains(&win),
+                    "{own}: {tool} {a}: {t}"
+                );
+                if t2.elapsed() > Duration::from_millis(1500) {
+                    eprintln!(
+                        "web firefox live: {own} {tool} {} ms",
+                        t2.elapsed().as_millis()
+                    );
+                }
+            }
+            eprintln!(
+                "web firefox live: {own} walled at {} ms",
+                t0.elapsed().as_millis()
+            );
+        }
+        for start in ["about:newtab", "about:home"] {
+            let gone_to = crate::desktop::on_desktop(D, || -> Result<(), String> {
+                let u = Uia::new()?;
+                let w = win::resolve(&json!(win), &private::Private::default())?;
+                go_settled(&u, &w, start)
+            })
+            .unwrap();
+            gone_to.unwrap_or_else(|e| panic!("Firefox at {start}: {e}"));
+            let p = crate::desktop::on_desktop(D, private::scan).unwrap();
+            assert!(
+                p.granted.contains(&bpid) && !p.has(bpid),
+                "{start}: the browser stays lent"
+            );
+            let r = tools::call(&mut ctx, "ui_tree", json!({"window": win, "desktop": D}));
+            assert!(!r.error, "{start}: {}", tools::text_of(&r));
+        }
+        owners().clear();
+        // clippy's own Firefox reads its own pages
+        let t = ok(&mut ctx, json!({"action": "open", "url": file("two.html")}));
+        assert!(t.contains("Page two"), "{t}");
+        let t = ok(&mut ctx, json!({"action": "close"}));
+        assert!(t.contains("closed"), "{t}");
+        assert!(browser_procs().is_empty(), "ended");
+        // the owner's line (`web action=owner`), started on this hidden desktop: Firefox takes
+        // the address before the mark and loads it
+        let folder = profile_of_key(&ff.key);
+        let line = owner_line(
+            private::Family::Gecko,
+            &ff.path.display().to_string(),
+            &file("two.html"),
+            &folder,
+        )
+        .unwrap();
+        assert_eq!(private::launch_refusal_in(&line, None), None, "{line}");
+        crate::browser::prepare_gecko(std::path::Path::new(&folder)).unwrap();
+        desk.launch(&line, None).expect("the owner's line");
+        // Firefox's launcher process starts the browser as a process of its own and ends: the
+        // browser is the one on clippy's profile folder
+        let t0 = Instant::now();
+        let (shown, main) = loop {
+            let main = browser_procs().first().map(|(p, ..)| *p);
+            let at = main.and_then(|m| {
+                crate::desktop::on_desktop(D, || -> Option<String> {
+                    let u = Uia::new().ok()?;
+                    let h = win::browser_windows_here()
+                        .into_iter()
+                        .find(|(_, p)| *p == m)?
+                        .0;
+                    let root = u.window(HWND(h as *mut _)).ok()?;
+                    u.page_doc(&root, None).and_then(|d| d.value)
+                })
+                .flatten()
+            });
+            if let Some(u) = at.as_ref().filter(|u| u.ends_with("two.html")) {
+                break (u.clone(), main);
+            }
+            if t0.elapsed() > Duration::from_secs(20) {
+                break (at.unwrap_or_default(), main);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        // the browser keeps the mark, so it is the owner's (private) while it is on their screen
+        let marked = main.and_then(private::command_line).unwrap_or_default();
+        let label = main.map(|m| private::scan().label(m).to_string());
+        crate::desktop::on_desktop(D, || end_browser(&browser_pids(), &private::scan()));
+        assert!(
+            shown.ends_with("two.html"),
+            "the owner's line loaded {shown:?}: {line}"
+        );
+        assert!(
+            marked.contains(private::HANDED_SWITCH),
+            "the browser lost the mark: {marked}"
+        );
+        assert_eq!(label.as_deref(), Some(private::HANDED), "{marked}");
+        assert!(browser_procs().is_empty(), "the owner's line ended");
     }
 
     /// The browser's file dialogs opened since `before`, waited for (5 s), front first.

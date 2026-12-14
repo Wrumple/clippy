@@ -454,12 +454,12 @@ Measured on one desktop PC (Windows 11, release build).
 ## Requirements
 
 - Windows 10 version 2004 or later, or Windows 11, on x64.
-- `web` uses a browser you have: your default one when it is Chromium-based, else Edge, which
+- `web` uses a browser you have: your default one when clippy supports it, else Edge, which
   comes with Windows. `clippy browser` lists the ones found; `clippy browser chrome` picks one,
   and an agent can name one for a call (`browser=chrome`). Supported: Edge, Chrome, Brave,
   Vivaldi, Opera, Opera GX, Chromium, Arc, Yandex, Thorium, Whale, Firefox, LibreWolf, Waterfox,
-  Zen and Floorp. Edge and Chrome are tested live; the others are driven the way their family
-  (Chromium or Firefox) is. Firefox is used only when you name it, until it has been tried.
+  Zen and Floorp. Edge, Chrome and Firefox are tested live; the others are driven the way
+  their family (Chromium or Firefox) is.
 - `ocr` uses the OCR languages installed in Windows.
 - `record` needs Media Foundation (on Windows N editions: the Media Feature Pack). An app's own
   sound needs Windows 11.

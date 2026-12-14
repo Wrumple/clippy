@@ -205,6 +205,9 @@ pub struct EditorFacts {
     pub children: bool,
     /// It says it holds several lines (`aria-multiline`, a `<textarea>`).
     pub multiline: bool,
+    /// Its browser doesn't say that (Firefox: no ARIA properties in UI Automation, and an
+    /// empty rich editor, an empty `<textarea>` and an empty `<input>` read the same).
+    pub lines_unknown: bool,
     /// It holds no text now.
     pub empty: bool,
 }
@@ -214,17 +217,30 @@ pub struct EditorFacts {
 /// button stays off, or the text is thrown away at the next key) (pure). A rich editor: an
 /// editable element that is no text box by type, or a text box with an element inside, or an
 /// empty one that holds several lines (an empty `<textarea>` is typed too: it hears that as
-/// well). Never a password box.
+/// well), or any empty one where the browser doesn't say (Firefox: a plain box is typed too, as
+/// a person types). Never a password box.
 pub fn types_into(f: &EditorFacts) -> bool {
     if f.password || !(f.editable || f.text) {
         return false;
     }
     match f.kind {
         "Group" | "Custom" | "Pane" | "Text" => f.editable,
-        "Edit" => f.children || (f.empty && f.multiline),
+        "Edit" => f.children || (f.empty && (f.multiline || f.lines_unknown)),
         // the page itself is a Document too: only an editable one is an editor
         "Document" => f.editable && (f.children || f.empty),
         _ => false,
+    }
+}
+
+/// The page Documents a browser window has, the shown ones only when there are any: Firefox
+/// keeps every tab's Document in its window, those of the tabs not shown said to be off the
+/// screen (as built the read took one of them for the page: `tab to=1` answered tab 2's).
+/// All of them when none is shown (a minimized window says that of every one).
+fn shown_first(docs: Vec<Node>) -> Vec<Node> {
+    if docs.iter().any(|d| !d.offscreen) {
+        docs.into_iter().filter(|d| !d.offscreen).collect()
+    } else {
+        docs
     }
 }
 
@@ -1099,6 +1115,7 @@ impl Uia {
         };
         if let (Some(n), Some(p)) = (&first, place)
             && !tools(n)
+            && !n.offscreen
             && area(n.rect.intersect(&p)) * 10 >= area(p) * 6
         {
             return first;
@@ -1115,7 +1132,7 @@ impl Uia {
                 64,
             )
             .ok()?;
-        let docs = docs.into_iter().filter(|n| !tools(n));
+        let docs = shown_first(docs.into_iter().filter(|n| !tools(n)).collect()).into_iter();
         match place {
             Some(p) => docs
                 .filter(|n| area(n.rect.intersect(&p)) * 10 >= area(p) * 6)
@@ -1148,7 +1165,8 @@ impl Uia {
                 64,
             )
             .unwrap_or_default();
-        let found: Vec<(String, i64)> = docs
+        // a tab not shown keeps its Document, said to be off the screen
+        let found: Vec<(String, i64)> = shown_first(docs)
             .into_iter()
             .filter_map(|d| {
                 let area = i64::from(d.rect.w().max(0)) * i64::from(d.rect.h().max(0));
@@ -1173,6 +1191,32 @@ impl Uia {
             .collect()
     }
 
+    /// Whether a Firefox window is still loading its page: its Stop button shows in place of
+    /// Reload until the page has loaded, pictures and all (Firefox's page says no `busy`;
+    /// Chromium's says it till then: a page with an 8 s picture was taken at 2.3 s in Firefox,
+    /// at 10 s in Edge). Looked for in its navigation bar, which comes before the page in the
+    /// window: never a walk of the page.
+    pub fn gecko_loading(&self, win: &IUIAutomationElement) -> bool {
+        let by_id = |id: &str| {
+            // SAFETY: a condition made from a string, owned for the call.
+            unsafe {
+                self.a
+                    .CreatePropertyCondition(
+                        UIA_AutomationIdPropertyId,
+                        &VARIANT::from(BSTR::from(id)),
+                    )
+                    .ok()
+            }
+        };
+        // SAFETY: UIA calls bounded by the timeouts set in `new`.
+        unsafe {
+            by_id("nav-bar")
+                .and_then(|c| win.FindFirst(TreeScope_Descendants, &c).ok())
+                .zip(by_id("stop-button"))
+                .is_some_and(|(nav, c)| nav.FindFirst(TreeScope_Descendants, &c).is_ok())
+        }
+    }
+
     /// Whether a page's Document says it is still loading (ARIA `busy`).
     pub fn busy(&self, doc: &IUIAutomationElement) -> bool {
         // SAFETY: one current property read.
@@ -1183,14 +1227,19 @@ impl Uia {
     }
 
     /// A browser's address bar, by what is the same in every language: Chromium's Edit of class
-    /// `OmniboxViewViews`, Firefox's Edit with the automation id `urlbar-input` (`urlbar` in
-    /// older ones).
+    /// `OmniboxViewViews`, Firefox's box with the automation id `urlbar-input` (`urlbar` in
+    /// older ones): an Edit, a ComboBox since Firefox 13x (the Group around it shares the
+    /// older id and is no bar).
     pub fn address_bar(&self, win: &IUIAutomationElement) -> Option<IUIAutomationElement> {
         // SAFETY: UIA calls bounded by the timeouts set in `new`.
         unsafe {
             let edit = self
                 .a
                 .CreatePropertyCondition(P_TYPE, &VARIANT::from(UIA_EditControlTypeId.0))
+                .ok()?;
+            let combo = self
+                .a
+                .CreatePropertyCondition(P_TYPE, &VARIANT::from(UIA_ComboBoxControlTypeId.0))
                 .ok()?;
             let class = self
                 .a
@@ -1199,6 +1248,7 @@ impl Uia {
                     &VARIANT::from(BSTR::from("OmniboxViewViews")),
                 )
                 .ok()?;
+            let omnibox = self.a.CreateAndCondition(&edit, &class).ok()?;
             let ids = ["urlbar-input", "urlbar"].map(|id| {
                 self.a
                     .CreatePropertyCondition(
@@ -1207,11 +1257,16 @@ impl Uia {
                     )
                     .ok()
             });
-            let mut any = class;
+            let mut id_any = None;
             for id in ids.into_iter().flatten() {
-                any = self.a.CreateOrCondition(&any, &id).ok()?;
+                id_any = Some(match id_any {
+                    None => id,
+                    Some(a) => self.a.CreateOrCondition(&a, &id).ok()?,
+                });
             }
-            let both = self.a.CreateAndCondition(&edit, &any).ok()?;
+            let boxes = self.a.CreateOrCondition(&edit, &combo).ok()?;
+            let urlbar = self.a.CreateAndCondition(&boxes, &id_any?).ok()?;
+            let both = self.a.CreateOrCondition(&omnibox, &urlbar).ok()?;
             let bar = win.FindFirst(TreeScope_Descendants, &both).ok()?;
             // a page's own box with that id is no address bar: the bar is the frame's
             self.page_of(&bar).is_none().then_some(bar)
@@ -1818,7 +1873,7 @@ impl Uia {
     pub fn editor_facts(&self, el: &IUIAutomationElement) -> Result<EditorFacts, String> {
         let n = self.current(el)?;
         // SAFETY: UIA calls on a live element, bounded by the timeouts set in `new`.
-        let (children, aria) = unsafe {
+        let (children, aria, framework) = unsafe {
             let children = self
                 .a
                 .RawViewWalker()
@@ -1829,7 +1884,11 @@ impl Uia {
                 .GetCurrentPropertyValue(UIA_AriaPropertiesPropertyId)
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            (children, aria)
+            let framework = el
+                .GetCurrentPropertyValue(UIA_FrameworkIdPropertyId)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            (children, aria, framework)
         };
         Ok(EditorFacts {
             kind: type_name(n.ctype),
@@ -1840,6 +1899,7 @@ impl Uia {
             multiline: aria
                 .split(';')
                 .any(|p| p.trim().eq_ignore_ascii_case("multiline=true")),
+            lines_unknown: framework == "Gecko",
             empty: n.value.as_deref().is_none_or(|v| v.trim().is_empty()),
         })
     }
@@ -2667,6 +2727,7 @@ mod tests {
             text: true,
             children,
             multiline,
+            lines_unknown: false,
             empty,
         };
         // X's post box, Gmail's body: a text box with paragraphs inside
@@ -2680,6 +2741,15 @@ mod tests {
         assert!(!types_into(&f("Edit", false, false, true)));
         assert!(!types_into(&f("Edit", false, false, false)));
         assert!(!types_into(&f("Edit", false, true, false)));
+        // Firefox doesn't say which box holds lines: an empty one is typed, one with text in it
+        // as in any browser (a rich editor's text is elements inside it)
+        let ff = |children: bool, empty: bool| EditorFacts {
+            lines_unknown: true,
+            ..f("Edit", children, false, empty)
+        };
+        assert!(types_into(&ff(false, true)));
+        assert!(types_into(&ff(true, false)));
+        assert!(!types_into(&ff(false, false)));
         // a password box never
         let mut pw = f("Edit", true, true, false);
         pw.password = true;

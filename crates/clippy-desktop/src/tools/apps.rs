@@ -284,6 +284,9 @@ pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
         },
     };
     if gecko && let Some(f) = private::profile_folder(private::Family::Gecko, &line) {
+        if crate::web::runs_on(&f) {
+            return Err(crate::web::GECKO_RUNNING.into());
+        }
         crate::browser::prepare_gecko(std::path::Path::new(&f))?;
     }
     let line = crate::web::with_test_switch(line);

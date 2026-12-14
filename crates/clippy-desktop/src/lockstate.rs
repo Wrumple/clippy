@@ -60,10 +60,16 @@ impl State {
     pub fn cause(self) -> Option<&'static str> {
         match self {
             State::Unlocked => None,
-            State::Locked => Some("the session is locked: Windows shows its lock screen, not the desktop"),
+            State::Locked => {
+                Some("the session is locked: Windows shows its lock screen, not the desktop")
+            }
             State::ScreenSaver => Some("a screen saver is in front of the desktop"),
-            State::Disconnected => Some("the session is disconnected (its Remote Desktop closed), so it has no screen"),
-            State::SecureDesktop => Some("Windows' secure desktop is up (a permission prompt or Ctrl+Alt+Del), and no program can see or type into it"),
+            State::Disconnected => {
+                Some("the session is disconnected (its Remote Desktop closed), so it has no screen")
+            }
+            State::SecureDesktop => Some(
+                "Windows' secure desktop is up (a permission prompt or Ctrl+Alt+Del), and no program can see or type into it",
+            ),
         }
     }
 }
@@ -98,10 +104,16 @@ pub const INPUT_INSTEAD: &str = "act on an element still works (ui_tree or find_
 
 /// Whether `need` works on `mode` in `state`, or exactly why not.
 pub fn check(mode: Mode, need: Need, state: State) -> Result<(), String> {
-    let Some(cause) = state.cause() else { return Ok(()) };
+    let Some(cause) = state.cause() else {
+        return Ok(());
+    };
     match (mode, need) {
-        (Mode::Real | Mode::Session, Need::ScreenPicture) => Err(format!("{cause}, so the screen can't be copied. {SCREEN_INSTEAD}")),
-        (Mode::Real | Mode::Session, Need::RealInput) => Err(format!("{cause}, so no keyboard or pointer input reaches it. {INPUT_INSTEAD}")),
+        (Mode::Real | Mode::Session, Need::ScreenPicture) => Err(format!(
+            "{cause}, so the screen can't be copied. {SCREEN_INSTEAD}"
+        )),
+        (Mode::Real | Mode::Session, Need::RealInput) => Err(format!(
+            "{cause}, so no keyboard or pointer input reaches it. {INPUT_INSTEAD}"
+        )),
         _ => Ok(()),
     }
 }
@@ -123,7 +135,9 @@ pub fn screen_copy_failed(state: State, raw: &str, remote: bool) -> String {
 /// (`capture`: why Windows' own window capture gave nothing either).
 pub fn window_picture_failed(state: State, capture: &str) -> String {
     let cause = state.cause().unwrap_or("the screen can't stand in for it");
-    format!("{cause}; the window drew nothing of itself and Windows' window capture gave nothing either ({capture}). ui_tree still reads it as text")
+    format!(
+        "{cause}; the window drew nothing of itself and Windows' window capture gave nothing either ({capture}). ui_tree still reads it as text"
+    )
 }
 
 /// A window that runs as administrator while this program does not (UIPI).
@@ -137,7 +151,9 @@ pub fn elevated(what: &str) -> String {
 /// administrator's window in front (`front_elevated`), else Windows' own refusal.
 pub fn input_blocked(state: State, front_elevated: bool) -> String {
     match state.cause() {
-        Some(cause) => format!("{cause}, so no keyboard or pointer input reaches it. {INPUT_INSTEAD}"),
+        Some(cause) => {
+            format!("{cause}, so no keyboard or pointer input reaches it. {INPUT_INSTEAD}")
+        }
         None if front_elevated => elevated("the window in front"),
         None => "Windows took none of the input (it gave no reason)".into(),
     }
@@ -147,20 +163,54 @@ pub fn input_blocked(state: State, front_elevated: bool) -> String {
 mod tests {
     use super::*;
 
-    const ALL_STATES: [State; 5] = [State::Unlocked, State::Locked, State::ScreenSaver, State::Disconnected, State::SecureDesktop];
-    const ALL_NEEDS: [Need; 8] =
-        [Need::Listing, Need::Launch, Need::UiaRead, Need::UiaAct, Need::WindowPicture, Need::PostedInput, Need::ScreenPicture, Need::RealInput];
+    const ALL_STATES: [State; 5] = [
+        State::Unlocked,
+        State::Locked,
+        State::ScreenSaver,
+        State::Disconnected,
+        State::SecureDesktop,
+    ];
+    const ALL_NEEDS: [Need; 8] = [
+        Need::Listing,
+        Need::Launch,
+        Need::UiaRead,
+        Need::UiaAct,
+        Need::WindowPicture,
+        Need::PostedInput,
+        Need::ScreenPicture,
+        Need::RealInput,
+    ];
 
     #[test]
     fn the_state_comes_from_windows_answers() {
-        assert_eq!(State::of(false, Some("Default"), Some(false)), State::Unlocked);
+        assert_eq!(
+            State::of(false, Some("Default"), Some(false)),
+            State::Unlocked
+        );
         assert_eq!(State::of(false, Some("default"), None), State::Unlocked);
-        assert_eq!(State::of(false, Some("Winlogon"), Some(true)), State::Locked);
-        assert_eq!(State::of(false, None, None), State::Locked, "unreadable is locked");
-        assert_eq!(State::of(false, Some("Winlogon"), Some(false)), State::SecureDesktop, "a permission prompt is not a lock");
-        assert_eq!(State::of(false, Some("Screen-saver"), Some(false)), State::ScreenSaver);
+        assert_eq!(
+            State::of(false, Some("Winlogon"), Some(true)),
+            State::Locked
+        );
+        assert_eq!(
+            State::of(false, None, None),
+            State::Locked,
+            "unreadable is locked"
+        );
+        assert_eq!(
+            State::of(false, Some("Winlogon"), Some(false)),
+            State::SecureDesktop,
+            "a permission prompt is not a lock"
+        );
+        assert_eq!(
+            State::of(false, Some("Screen-saver"), Some(false)),
+            State::ScreenSaver
+        );
         // a disconnected session wins over whatever its desktop says
-        assert_eq!(State::of(true, Some("Default"), Some(false)), State::Disconnected);
+        assert_eq!(
+            State::of(true, Some("Default"), Some(false)),
+            State::Disconnected
+        );
         assert_eq!(State::of(true, None, None), State::Disconnected);
     }
 
@@ -168,7 +218,11 @@ mod tests {
     fn unlocked_everything_works_everywhere() {
         for mode in [Mode::Headless, Mode::Ghost, Mode::Session, Mode::Real] {
             for need in ALL_NEEDS {
-                assert_eq!(check(mode, need, State::Unlocked), Ok(()), "{mode:?} {need:?}");
+                assert_eq!(
+                    check(mode, need, State::Unlocked),
+                    Ok(()),
+                    "{mode:?} {need:?}"
+                );
             }
         }
     }
@@ -178,18 +232,29 @@ mod tests {
         for state in ALL_STATES.into_iter().filter(|s| *s != State::Unlocked) {
             for need in ALL_NEEDS {
                 for mode in [Mode::Headless, Mode::Ghost] {
-                    assert_eq!(check(mode, need, state), Ok(()), "a hidden desktop is never the input desktop: {mode:?} {need:?} {state:?}");
+                    assert_eq!(
+                        check(mode, need, state),
+                        Ok(()),
+                        "a hidden desktop is never the input desktop: {mode:?} {need:?} {state:?}"
+                    );
                 }
                 for mode in [Mode::Real, Mode::Session] {
                     let r = check(mode, need, state);
                     match need {
                         Need::ScreenPicture => {
                             let e = r.unwrap_err();
-                            assert!(e.starts_with(state.cause().unwrap()) && e.contains("screenshot window="), "{e}");
+                            assert!(
+                                e.starts_with(state.cause().unwrap())
+                                    && e.contains("screenshot window="),
+                                "{e}"
+                            );
                         }
                         Need::RealInput => {
                             let e = r.unwrap_err();
-                            assert!(e.starts_with(state.cause().unwrap()) && e.contains("act ref="), "{e}");
+                            assert!(
+                                e.starts_with(state.cause().unwrap()) && e.contains("act ref="),
+                                "{e}"
+                            );
                         }
                         _ => assert_eq!(r, Ok(()), "{mode:?} {need:?} {state:?}"),
                     }
@@ -210,13 +275,31 @@ mod tests {
                 assert!(!text.contains('?'), "{text}");
             }
         }
-        assert_eq!(screen_copy_failed(State::Unlocked, "Access is denied.", false), "screen copy: Access is denied.");
+        assert_eq!(
+            screen_copy_failed(State::Unlocked, "Access is denied.", false),
+            "screen copy: Access is denied."
+        );
         // measured 2026-12-14: an unlocked Remote Desktop session whose client draws nothing
         let rdp = screen_copy_failed(State::Unlocked, "Access is denied.", true);
-        assert!(rdp.starts_with("screen copy: Access is denied. This is a Remote Desktop session") && rdp.contains("RemoteDesktop_SuppressWhenMinimized"), "{rdp}");
-        assert!(screen_copy_failed(State::Disconnected, "x", true).starts_with("the session is disconnected"));
-        assert!(input_blocked(State::Unlocked, true).starts_with("the window in front runs as administrator"));
-        assert!(input_blocked(State::Locked, true).starts_with("the session is locked"), "the lock is the cause when both");
-        assert!(elevated("Task Manager").contains("UIPI") && elevated("x").contains("It is not a lock"));
+        assert!(
+            rdp.starts_with("screen copy: Access is denied. This is a Remote Desktop session")
+                && rdp.contains("RemoteDesktop_SuppressWhenMinimized"),
+            "{rdp}"
+        );
+        assert!(
+            screen_copy_failed(State::Disconnected, "x", true)
+                .starts_with("the session is disconnected")
+        );
+        assert!(
+            input_blocked(State::Unlocked, true)
+                .starts_with("the window in front runs as administrator")
+        );
+        assert!(
+            input_blocked(State::Locked, true).starts_with("the session is locked"),
+            "the lock is the cause when both"
+        );
+        assert!(
+            elevated("Task Manager").contains("UIPI") && elevated("x").contains("It is not a lock")
+        );
     }
 }

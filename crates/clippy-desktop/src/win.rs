@@ -885,7 +885,11 @@ pub fn state() -> crate::lockstate::State {
         n.eq_ignore_ascii_case("Default") || n.eq_ignore_ascii_case("Screen-saver")
     });
     // the lock flag is asked only when the input desktop is not the session's own
-    let flag = if disconnected || unlocked_desk { None } else { session_lock_flag() };
+    let flag = if disconnected || unlocked_desk {
+        None
+    } else {
+        session_lock_flag()
+    };
     crate::lockstate::State::of(disconnected, desk.as_deref(), flag)
 }
 
@@ -906,7 +910,9 @@ pub fn session_state() -> &'static str {
 /// administrator's process of this account refuses exactly that); None when nothing can be read.
 pub fn runs_elevated(pid: u32) -> Option<bool> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
-    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };

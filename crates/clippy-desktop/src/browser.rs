@@ -479,6 +479,12 @@ pub fn found() -> Vec<Choice> {
             by_kind.push((k, p));
         }
     };
+    // this crate's tests: a Firefox that is not installed (an unpacked copy), named by
+    // CLIPPY_TEST_FIREFOX, is found as Firefox (the live tests drive it as `browser=firefox`)
+    #[cfg(test)]
+    if let Some(p) = std::env::var_os("CLIPPY_TEST_FIREFOX") {
+        take(PathBuf::from(p));
+    }
     for k in KINDS {
         for exe in k.exes {
             if let Some(p) = find::app_path(exe) {
@@ -527,42 +533,30 @@ pub fn default_choice() -> Option<Choice> {
 /// `auto` among `found` (pure): Edge while `keep_edge` (the owner has chosen nothing and
 /// clippy's Edge profile is there: the sites they signed in to live in it, and a new default
 /// browser must not leave them behind); else the PC's default for https when it is one of
-/// them; else Edge, else the first. Never a Firefox-family browser: clippy's Firefox has not
-/// been tried live yet, so it runs only when named (`browser firefox`, `browser=firefox`).
-/// That rule goes once it has been.
+/// them, Firefox and its kin too (every web action is tried live on Firefox as on Chrome);
+/// else Edge, else the first Chromium one, else the first.
 pub fn auto_of(found: &[Choice], default: Option<&Choice>, keep_edge: bool) -> Option<Choice> {
-    let tried: Vec<&Choice> = found
-        .iter()
-        .filter(|f| f.kind.family == Family::Chromium)
-        .collect();
-    let edge = tried.iter().find(|f| f.kind.name == "edge");
+    let edge = found.iter().find(|f| f.kind.name == "edge");
     if keep_edge && let Some(e) = edge {
-        return Some((*e).clone());
+        return Some(e.clone());
     }
     if let Some(d) = default
-        && let Some(f) = tried.iter().find(|f| std::ptr::eq(f.kind, d.kind))
+        && let Some(f) = found.iter().find(|f| std::ptr::eq(f.kind, d.kind))
     {
-        return Some((*f).clone());
+        return Some(f.clone());
     }
-    edge.or_else(|| tried.first()).map(|f| (*f).clone())
+    edge.or_else(|| found.iter().find(|f| f.kind.family == Family::Chromium))
+        .or_else(|| found.first())
+        .cloned()
 }
 
 /// What `auto` answers when it finds nothing to use.
 #[cfg(windows)]
-fn none_found(found: &[Choice]) -> String {
-    if found.is_empty() {
-        format!(
-            "no supported browser was found on this PC ({}): install one, or give the path to one's program",
-            names()
-        )
-    } else {
-        let here: Vec<&str> = found.iter().map(|f| f.kind.name).collect();
-        format!(
-            "auto picks only a Chromium browser (Firefox has not been tried live with clippy); name the one to use: {} browser {}",
-            crate::ext::brand().program,
-            here[0]
-        )
-    }
+fn none_found() -> String {
+    format!(
+        "no supported browser was found on this PC ({}): install one, or give the path to one's program",
+        names()
+    )
 }
 
 /// `auto` on this PC: [`auto_of`], keeping Edge when `unset` (the owner has never chosen) and
@@ -571,7 +565,7 @@ fn none_found(found: &[Choice]) -> String {
 fn auto(unset: bool) -> Result<Choice, String> {
     let found = found();
     let keep_edge = unset && std::path::Path::new(&crate::web::profile_of_key(EDGE_KEY)).is_dir();
-    auto_of(&found, default_choice().as_ref(), keep_edge).ok_or_else(|| none_found(&found))
+    auto_of(&found, default_choice().as_ref(), keep_edge).ok_or_else(none_found)
 }
 
 /// Edge's profile key (its folder is `browser-msedge`, from before the other browsers).
@@ -629,9 +623,10 @@ pub fn parse(word: &str) -> Result<Choice, String> {
         .ok_or_else(|| {
             let here = found_names();
             format!(
-                "{} is not installed on this PC (found: {}): give the path to its program if it is a portable copy",
+                "{} is not installed on this PC (found: {}). A portable copy is the owner's to choose: {} browser <path to its program>",
                 k.label,
-                if here.is_empty() { "none".into() } else { here }
+                if here.is_empty() { "none".into() } else { here },
+                crate::ext::brand().program
             )
         })
 }
@@ -815,8 +810,12 @@ pub fn report() -> String {
 /// The preferences clippy's Firefox (and its kin) start with, in `user.js` of its profile
 /// folder: no first-run, welcome, what's-new or privacy-notice pages, no default-browser
 /// question, no telemetry or data reporting, no studies, no account (sync) sign-in prompt, no
-/// session restore, no quit or close warnings, accessibility on (UI Automation reads the page
-/// through it) and the developer tools off (what is typed there runs in the page, signed in).
+/// session restore, no quit or close warnings, no new-tab feeds (stories, sponsored sites,
+/// weather), accessibility on (UI Automation reads the page through it), the developer tools
+/// off (what is typed there runs in the page, signed in) and drawn without the graphics card:
+/// on a hidden desktop Firefox's GPU process crashes at each start (Firefox 162: four crash
+/// reports, then it draws without it) and a picture it draws with the card is black; drawn in
+/// software the window's picture is live there.
 pub const GECKO_USER_JS: &str = r#"// written by clippy before each start of its own browser
 user_pref("accessibility.force_disabled", 0);
 user_pref("app.normandy.api_url", "");
@@ -828,7 +827,13 @@ user_pref("browser.crashReports.unsubmittedCheck.autoSubmit2", false);
 user_pref("browser.disableResetPrompt", true);
 user_pref("browser.discovery.enabled", false);
 user_pref("browser.messaging-system.whatsNewPanel.enabled", false);
+user_pref("browser.newtabpage.activity-stream.feeds.section.topstories", false);
 user_pref("browser.newtabpage.activity-stream.feeds.telemetry", false);
+user_pref("browser.newtabpage.activity-stream.feeds.topsites", false);
+user_pref("browser.newtabpage.activity-stream.feeds.weatherfeed", false);
+user_pref("browser.newtabpage.activity-stream.showSponsored", false);
+user_pref("browser.newtabpage.activity-stream.showSponsoredTopSites", false);
+user_pref("browser.newtabpage.activity-stream.showWeather", false);
 user_pref("browser.newtabpage.activity-stream.telemetry", false);
 user_pref("browser.newtabpage.enabled", false);
 user_pref("browser.ping-centre.telemetry", false);
@@ -845,6 +850,7 @@ user_pref("browser.startup.page", 0);
 user_pref("browser.startup.upgradeDialog.enabled", false);
 user_pref("browser.tabs.warnOnClose", false);
 user_pref("browser.tabs.warnOnCloseOtherTabs", false);
+user_pref("browser.topsites.contile.enabled", false);
 user_pref("browser.translations.automaticallyPopup", false);
 user_pref("browser.uitour.enabled", false);
 user_pref("browser.urlbar.autoFill", false);
@@ -859,12 +865,16 @@ user_pref("devtools.chrome.enabled", false);
 user_pref("devtools.debugger.remote-enabled", false);
 user_pref("devtools.policy.disabled", true);
 user_pref("extensions.pocket.enabled", false);
+user_pref("gfx.webrender.software", true);
 user_pref("identity.fxaccounts.enabled", false);
 user_pref("identity.fxaccounts.toolbar.enabled", false);
+user_pref("layers.acceleration.disabled", true);
+user_pref("layers.gpu-process.enabled", false);
 user_pref("messaging-system.rsexperimentloader.enabled", false);
 user_pref("startup.homepage_override_url", "");
 user_pref("startup.homepage_welcome_url", "");
 user_pref("startup.homepage_welcome_url.additional", "");
+user_pref("termsofuse.bypassNotification", true);
 user_pref("toolkit.coverage.endpoint.base", "");
 user_pref("toolkit.coverage.opt-out", true);
 user_pref("toolkit.startup.max_resumed_crashes", -1);
@@ -948,8 +958,9 @@ mod tests {
         assert_eq!(id("msedgewebview2.exe", None), None);
     }
 
-    /// `auto`: the default for https when supported and there, else Edge, else the first; a
-    /// copy chosen by its path that is not the installed one has a profile of its own.
+    /// `auto`: the default for https when supported and there (Firefox too), else Edge, else
+    /// the first Chromium one, else the first; a copy chosen by its path that is not the
+    /// installed one has a profile of its own.
     #[test]
     fn auto_takes_the_default_then_edge_then_the_first_and_a_copy_has_its_own_profile() {
         let c = |name: &str, path: &str| Choice {
@@ -977,14 +988,17 @@ mod tests {
             keep(std::slice::from_ref(&chrome), Some(&chrome)),
             Some("chrome")
         );
-        // F6: Firefox is never auto's (untried live): only when named
+        // Firefox, tried live: auto's when it is the PC's default, or the only browser there;
+        // with no default a Chromium one before it; Edge still kept while it holds the sign-ins
         let with_ff = vec![edge.clone(), chrome.clone(), ff.clone()];
-        assert_eq!(pick(&with_ff, Some(&ff)), Some("edge"));
+        assert_eq!(pick(&with_ff, Some(&ff)), Some("firefox"));
         assert_eq!(
             pick(&[ff.clone(), chrome.clone()], Some(&ff)),
-            Some("chrome")
+            Some("firefox")
         );
-        assert_eq!(pick(std::slice::from_ref(&ff), Some(&ff)), None);
+        assert_eq!(pick(&[ff.clone(), chrome.clone()], None), Some("chrome"));
+        assert_eq!(pick(std::slice::from_ref(&ff), None), Some("firefox"));
+        assert_eq!(keep(&with_ff, Some(&ff)), Some("edge"));
         let k = by_name("chrome").unwrap();
         let inst = Path::new(r"C:\Users\x\AppData\Local\Google\Chrome\Application\chrome.exe");
         assert_eq!(key_for(k, inst, Some(inst)), "chrome");
@@ -1078,13 +1092,17 @@ mod tests {
         assert_eq!(launch_key("browser.exe", "browser.exe"), "browser");
     }
 
-    /// clippy's Firefox starts with no first-run page, no telemetry, no studies, no sync
-    /// prompt, no session restore, and accessibility on; the file is written once per change.
+    /// clippy's Firefox starts with no first-run page or terms modal, no telemetry, no studies,
+    /// no sync prompt, no session restore, accessibility on and drawn in software (a live
+    /// picture on a hidden desktop); the file is written once per change.
     #[test]
     fn a_gecko_profile_gets_its_user_js_before_it_starts() {
         for (pref, value) in [
             ("accessibility.force_disabled", "0"),
             ("browser.aboutwelcome.enabled", "false"),
+            ("termsofuse.bypassNotification", "true"),
+            ("layers.acceleration.disabled", "true"),
+            ("layers.gpu-process.enabled", "false"),
             ("browser.startup.homepage_override.mstone", "\"ignore\""),
             ("browser.shell.checkDefaultBrowser", "false"),
             ("datareporting.policy.dataSubmissionEnabled", "false"),

@@ -185,9 +185,28 @@ impl TestWindow {
                     child(w!("Button"), PCWSTR(c.as_ptr()), 0, 10, 130, 200, 103);
                 }
                 let _ = ShowWindow(main, SW_SHOWNOACTIVATE);
+                // its handle goes out once its picture shows it drawn (3 s at most): Windows
+                // composes a window's picture a while after it paints, and under a busy CPU (a
+                // browser drawing in software beside the tests) a recording's first frame
+                // taken at once was its title over black
+                let mut msg = MSG::default();
+                let shown = Instant::now();
+                loop {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    let whole = crate::win::outer_of(main);
+                    let body = crate::capture::client_in(main, (whole.l, whole.t));
+                    let drawn = crate::capture::grab_window(main, whole)
+                        .is_ok_and(|img| !img.black_body_in(body));
+                    if drawn || shown.elapsed() > std::time::Duration::from_secs(3) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 tx.send((main.0 as isize, edit.0 as isize, check.0 as isize))
                     .unwrap();
-                let mut msg = MSG::default();
                 while !stop2.load(Ordering::SeqCst) {
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         let _ = TranslateMessage(&msg);
@@ -466,6 +485,17 @@ pub fn pe_imports(pe: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
 /// RGB32 read-back would have its own bottom-up question, and a wrong answer to it would
 /// hide a recording written upside down.
 pub fn first_frame(path: &Path) -> (u32, u32, usize, Vec<u8>) {
+    frame_of(path, false)
+}
+
+/// [`first_frame`] for the LAST frame: what the recording shows at its end (a window just
+/// opened can be recorded before the compositor has its first picture when the PC is busy;
+/// by the end of a 1 s recording it has).
+pub fn last_frame(path: &Path) -> (u32, u32, usize, Vec<u8>) {
+    frame_of(path, true)
+}
+
+fn frame_of(path: &Path, last: bool) -> (u32, u32, usize, Vec<u8>) {
     let wide: Vec<u16> = path
         .as_os_str()
         .to_string_lossy()
@@ -482,7 +512,7 @@ pub fn first_frame(path: &Path) -> (u32, u32, usize, Vec<u8>) {
         let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         reader.SetCurrentMediaType(video, None, &want).unwrap();
         let mut found = None;
-        for _ in 0..50 {
+        for _ in 0..if last { 10_000 } else { 50 } {
             let mut sample = None;
             let mut flags = 0u32;
             reader
@@ -490,7 +520,9 @@ pub fn first_frame(path: &Path) -> (u32, u32, usize, Vec<u8>) {
                 .unwrap();
             if sample.is_some() {
                 found = sample;
-                break;
+                if !last {
+                    break;
+                }
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;

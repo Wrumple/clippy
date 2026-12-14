@@ -98,6 +98,10 @@ pub struct Opts {
     pub urls: bool,
     /// Pictures by their description.
     pub images: bool,
+    /// A list item's or a cell's name is its text, and its plain words are no elements of their
+    /// own (Firefox: under one, only its bullet, links and controls are): the words are put back
+    /// between those, in order.
+    pub named_items: bool,
 }
 
 const REF_OPEN: char = '\u{E000}';
@@ -564,7 +568,9 @@ impl Walk<'_> {
                     self.bullet = true;
                     self.list_depth += 1;
                     self.scopes.push(HashMap::new());
-                    if kids {
+                    if kids && self.o.named_items {
+                        self.walk_named(i, e);
+                    } else if kids {
                         self.walk(i + 1, e);
                     } else {
                         self.inline(&it.name, it.rect);
@@ -587,7 +593,9 @@ impl Walk<'_> {
                             self.cur.push_str(" |");
                             self.last = Rect::default();
                         }
-                        if kids {
+                        if kids && self.o.named_items {
+                            self.walk_named(i, e);
+                        } else if kids {
                             self.walk(i + 1, e);
                         } else {
                             self.inline(&it.name, Rect::default());
@@ -610,6 +618,61 @@ impl Walk<'_> {
             }
             i = e;
         }
+    }
+
+    /// The words of item `i` (its name, as [`Opts::named_items`] says) put back between its
+    /// children, in order: each child's own words are found in what is left of the name, what
+    /// comes before them is said first, and what is left after the last child is said last. A
+    /// bullet that is the item's first child says nothing ("1." is kept).
+    fn walk_named(&mut self, i: usize, e: usize) {
+        let name = self.items[i].name.clone();
+        let mut rest = name.as_str();
+        let mut j = i + 1;
+        while j < e {
+            let k = self.end[j].min(e);
+            let said = self.said(j);
+            if !said.is_empty()
+                && let Some(at) = rest.find(&said)
+            {
+                let before = rest[..at].trim();
+                if !before.is_empty() {
+                    self.inline(before, Rect::default());
+                }
+                rest = &rest[at + said.len()..];
+            }
+            let bullet = j == i + 1
+                && k == j + 1
+                && self.items[j].kind == Kind::Text
+                && !said.chars().any(char::is_alphanumeric);
+            if !bullet {
+                self.walk(j, k);
+            }
+            j = k;
+        }
+        let tail = rest.trim();
+        if !tail.is_empty() {
+            self.inline(tail, Rect::default());
+        }
+    }
+
+    /// The words item `j` stands for in its parent's name: a leaf's name, a named list item's or
+    /// cell's name, else its children's words in order.
+    fn said(&self, j: usize) -> String {
+        let it = &self.items[j];
+        let k = self.end[j];
+        if k == j + 1 || (matches!(it.kind, Kind::ListItem | Kind::Row) && !it.name.is_empty()) {
+            return it.name.clone();
+        }
+        let mut parts = Vec::new();
+        let mut x = j + 1;
+        while x < k {
+            let s = self.said(x);
+            if !s.is_empty() {
+                parts.push(s);
+            }
+            x = self.end[x].min(k);
+        }
+        parts.join(" ")
     }
 }
 
@@ -985,7 +1048,7 @@ mod tests {
             Opts {
                 all: true,
                 urls: true,
-                images: false,
+                ..Opts::default()
             },
         );
         assert!(
@@ -996,6 +1059,50 @@ mod tests {
             full.contains("[Acer USB C Hub, 5-in-1](e10) <https://www.amazon.com/dp/B0CXYZ1234>"),
             "{full}"
         );
+    }
+
+    /// Firefox's lists and cells: an item's words are its name only (under it are its bullet,
+    /// links and controls), so they are put back between those in order; its bullet says
+    /// nothing and a number is kept. A nested list's words are said once, in the nested item.
+    #[test]
+    fn a_firefox_list_item_says_its_words_around_its_links() {
+        let items = vec![
+            it(0, Kind::Block, "Page"),
+            it(1, Kind::Block, "log"),
+            it(2, Kind::ListItem, "• alpha one"),
+            it(3, Kind::Text, "•"),
+            it(2, Kind::ListItem, "• item item link after"),
+            it(3, Kind::Text, "•"),
+            it(3, Kind::Link, "item link"),
+            it(2, Kind::ListItem, "• parent words • child words"),
+            it(3, Kind::Text, "•"),
+            it(3, Kind::Block, ""),
+            it(4, Kind::ListItem, "• child words"),
+            it(5, Kind::Text, "•"),
+            it(1, Kind::Block, ""),
+            it(2, Kind::ListItem, "1. first numbered"),
+            it(3, Kind::Text, "1."),
+            it(1, Kind::Block, ""),
+            it(2, Kind::Row, ""),
+            it(3, Kind::Row, "see cell link now"),
+            it(4, Kind::Link, "cell link"),
+            it(3, Kind::Row, "plain cell"),
+        ];
+        let firefox = Opts {
+            named_items: true,
+            ..Opts::default()
+        };
+        assert_eq!(
+            shown(&items, firefox),
+            "- alpha one\n\
+             - item [item link](e6) after\n\
+             - parent words\n\
+             \x20 - child words\n\
+             - 1. first numbered\n\
+             see [cell link](e18) now | plain cell"
+        );
+        // elsewhere (Chromium says the words as elements of their own) the children are read
+        assert!(shown(&items, Opts::default()).starts_with("- •\n"));
     }
 
     #[test]

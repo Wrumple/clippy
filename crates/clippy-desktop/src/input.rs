@@ -16,9 +16,14 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
     if n as usize != inputs.len() {
         // said by its cause: the session's state, else an administrator's window in front (UIPI)
         let front = crate::win::foreground();
-        let pid = crate::win::pid_of(windows::Win32::Foundation::HWND(front as *mut core::ffi::c_void));
+        let pid = crate::win::pid_of(windows::Win32::Foundation::HWND(
+            front as *mut core::ffi::c_void,
+        ));
         let elevated = front != 0 && crate::win::runs_elevated(pid) == Some(true);
-        return Err(crate::lockstate::input_blocked(crate::win::state(), elevated));
+        return Err(crate::lockstate::input_blocked(
+            crate::win::state(),
+            elevated,
+        ));
     }
     Ok(())
 }

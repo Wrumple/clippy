@@ -1015,7 +1015,9 @@ mod tests {
         );
         assert!(said.contains("blacked out: none"), "{said}");
         assert_eq!(images(&r).len(), 2, "{said}");
-        let (w, h, stride, nv12) = crate::testkit::first_frame(&out);
+        // the last frame: a window just opened can be recorded before the compositor has its
+        // first picture of it while the whole suite runs (a browser drawing in software beside it)
+        let (w, h, stride, nv12) = crate::testkit::last_frame(&out);
         assert!(w >= 500 && h >= 240, "{w}x{h}");
         let luma: u64 = (0..h as usize)
             .flat_map(|y| {
