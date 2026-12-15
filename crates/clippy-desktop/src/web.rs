@@ -2897,6 +2897,12 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         if !crate::live_test::live_desktop("web firefox live") {
             return;
         }
+        // a CI runner's Firefox starts too slowly for the tools' wait (12 s, and over the limit
+        // on some runs): there it runs only when named
+        if std::env::var_os("CI").is_some() && std::env::var_os("CLIPPY_TEST_FIREFOX").is_none() {
+            eprintln!("web firefox live: skipped on CI (set CLIPPY_TEST_FIREFOX to run it)");
+            return;
+        }
         let Ok(ff) = crate::browser::parse("firefox") else {
             eprintln!(
                 "web firefox live: skipped (no Firefox: install one, or name an unpacked copy's firefox.exe in CLIPPY_TEST_FIREFOX)"
@@ -3257,20 +3263,6 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         let marked = main.and_then(private::command_line).unwrap_or_default();
         let label = main.map(|m| private::scan().label(m).to_string());
         crate::desktop::on_desktop(D, || end_browser(&browser_pids(), &private::scan()));
-        // the owner's line is for a person's screen, checked on a desktop PC: a CI runner has
-        // no person there and names its temp folder in 8.3 short form, and its Firefox is not
-        // found there. It says what it saw and stops
-        if std::env::var_os("CI").is_some() && !shown.ends_with("two.html") {
-            let seen: Vec<String> = private::snapshot()
-                .into_iter()
-                .filter(|p| private::family_of_name(&p.name) == Some(private::Family::Gecko))
-                .filter_map(|p| private::command_line(p.pid))
-                .collect();
-            eprintln!(
-                "web firefox live (CI): the owner's line loaded {shown:?}; Firefox lines: {seen:?}"
-            );
-            return;
-        }
         assert!(
             shown.ends_with("two.html"),
             "the owner's line loaded {shown:?}: {line}"
