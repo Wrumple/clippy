@@ -112,39 +112,38 @@ account, nothing sent anywhere.
 
 ## What you can ask for
 
-**Let a coding agent test the app it just built.** This is the big one. An agent that writes a
-desktop app normally cannot see it. With clippy it starts the build, reads the window, clicks
-through it and shows you a picture or a short video, while you keep typing in your editor.
-
-> Run the build and open the settings window. Check that the Save button is disabled until a name
-> is typed, and show me a screenshot.
-
-> Record ten seconds of the new loading animation so I can look at it.
-
-**Drive apps that have no API.**
-
-> Open the installer and click through it with the defaults. Tell me where it stops.
-
-> Wait until the export window says Done, then read the file path from it.
-
-**Use the web like a person would.**
-
-> Find three 1 TB NVMe drives under $80 on Amazon and put the best one in the cart.
-
-It reads pages as text and stops for your Yes before anything is bought.
-
-**Post and read mail for you.**
-
-> Post this clip to TikTok and YouTube Shorts with the caption "First flight".
-
-> Read today's mail and tell me what needs an answer. Draft the replies, send nothing.
-
-You sign in to each site once, in clippy's browser. Before anything is posted, sent or uploaded,
-clippy shows you what is going out and waits for your Yes.
-
-**Look at the machine.**
-
-> What is using all my memory? Is anything stuck?
+<table>
+<tr>
+<td width="50%" valign="top">
+<b>Test the app it just built</b><br>
+<i>"Run the build, open Settings and check that Save stays disabled until a name is typed. Show me a screenshot."</i>
+</td>
+<td width="50%" valign="top">
+<b>Drive apps that have no API</b><br>
+<i>"Click through the installer with the defaults and tell me where it stops."</i>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<b>Shop the web like a person</b><br>
+<i>"Find three 1 TB NVMe drives under $80 and put the best one in the cart."</i> It stops for your Yes before anything is bought.
+</td>
+<td width="50%" valign="top">
+<b>Post and read mail</b><br>
+<i>"Post this clip to TikTok and YouTube Shorts with the caption 'First flight'."</i> You see the post and say Yes first.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<b>Show you what it did</b><br>
+<i>"Record ten seconds of the new loading animation so I can look at it."</i>
+</td>
+<td width="50%" valign="top">
+<b>Look at the machine</b><br>
+<i>"What is using all my memory? Is anything stuck?"</i>
+</td>
+</tr>
+</table>
 
 ## How it compares
 
@@ -267,6 +266,13 @@ Every tool is also a command: `clippy <tool> key=value ...`. `clippy help <tool>
 
 ## Posting, mail and your own browser
 
+You sign in to each site once, yourself. Your own browser is lent only by your Yes, for 10
+minutes. Before anything is bought, posted, sent or uploaded, a box on your screen shows what is
+going out, and only your click answers it.
+
+<details>
+<summary><b>How signing in, lending and the questions work</b></summary>
+
 **Signing in.** clippy's browser starts with no sign-ins. `web action=owner url=...` puts it on
 your screen so you sign in to a site yourself; after that the agent uses the site hidden. The
 agent never types or sees your password.
@@ -312,10 +318,15 @@ posts through a driven browser. clippy goes at a person's pace and never solves 
 but that risk is yours. The questions know a button by its words, on the sites and in the
 languages they carry; a site can word one differently.
 
+</details>
+
 ## On the command line
 
 The same tools work from a terminal, which is the quickest way to see what an agent sees. This is
-a real session:
+a real session.
+
+<details>
+<summary><b>The session as text</b></summary>
 
 ```console
 > clippy launch command=charmap.exe
@@ -345,8 +356,10 @@ now: CheckBox "Advanced view" [34,449 192x20] invoke toggle:on
 ended pid 9372 (1 process(es))
 ```
 
+</details>
+
 <p align="center">
-  <img src="assets/marked-window.png" width="420" alt="Character Map, running on the hidden desktop, as clippy pictures it: every control boxed and numbered"><br>
+  <img src="assets/marked-window.png" width="300" alt="Character Map, running on the hidden desktop, as clippy pictures it: every control boxed and numbered"><br>
   <sub>The same window as <code>clippy screenshot marks=true</code> sees it. It was never on the screen.</sub>
 </p>
 
@@ -362,6 +375,9 @@ it is in Chrome, on the hidden desktop:
 <p align="center">
   <img src="assets/how-it-works.svg" width="820" alt="The agent talks to clippy over MCP. clippy runs apps on a hidden desktop and leaves your desktop alone.">
 </p>
+
+<details>
+<summary><b>The hidden desktop, ghost apps and reading before looking</b></summary>
 
 **The hidden desktop.** Windows can hold several desktops in one sign-in session; you only ever
 see one. clippy makes one per agent and starts the agent's apps there. Those apps are real: they
@@ -380,6 +396,8 @@ makes that the default, for when you want to watch.
 cheaper and more exact than a picture, and it gives every control a ref such as `e12` that `act`
 takes. `screenshot marks=true` draws the same refs on a picture. `ocr` covers apps that expose no
 controls at all.
+
+</details>
 
 ## Safety: what it does, and where it stops
 
@@ -412,7 +430,8 @@ out of what the agent sees and puts you in front of the things that cost money.
 > accidents and keep private things out of the model's context. They are not a defence against an
 > agent that is trying to get around them.
 
-Other things you should know before you run it:
+<details>
+<summary><b>Other things to know before you run it</b></summary>
 
 - **The questions are a best effort.** They recognise buttons by their words, in several
   languages. A site can word a button in a way they do not know.
@@ -433,6 +452,8 @@ Other things you should know before you run it:
 - **The binaries are not code-signed.** Windows SmartScreen may warn about a download. Release
   zips carry a [build attestation](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)
   you can check with `gh attestation verify <zip> -R tutlouise/clippy`, or build from source.
+
+</details>
 
 Found a way past one of these? See [SECURITY.md](SECURITY.md).
 
@@ -496,43 +517,88 @@ and reuse everything else.
 
 ## FAQ
 
-**Is this Microsoft's Clippy?** No. This project is not affiliated with or endorsed by Microsoft.
+<details>
+<summary><b>Is this Microsoft's Clippy?</b></summary>
+
+No. This project is not affiliated with or endorsed by Microsoft.
 It is named for being a helper on your desktop.
 
-**Is this the Rust linter?** No. That is [rust-clippy](https://github.com/rust-lang/rust-clippy)
+</details>
+<details>
+<summary><b>Is this the Rust linter?</b></summary>
+
+No. That is [rust-clippy](https://github.com/rust-lang/rust-clippy)
 (`cargo clippy`).
 
-**Which agents does it work with?** Any MCP client that can start a local program: Claude Code,
+</details>
+<details>
+<summary><b>Which agents does it work with?</b></summary>
+
+Any MCP client that can start a local program: Claude Code,
 Codex, Cursor, Claude Desktop, VS Code, Gemini CLI and others. It also works with no agent at all,
 from a terminal.
 
-**Can it use the browser I'm already signed in to?** Only when you say Yes to a box on your
+</details>
+<details>
+<summary><b>Can it use the browser I'm already signed in to?</b></summary>
+
+Only when you say Yes to a box on your
 screen, and then for 10 minutes. Otherwise it uses its own.
 
-**Will it post or send without asking me?** No, unless you turn that question off yourself with
+</details>
+<details>
+<summary><b>Will it post or send without asking me?</b></summary>
+
+No, unless you turn that question off yourself with
 `clippy asks post off`.
 
-**Does it need administrator rights?** No. It installs and runs as you.
+</details>
+<details>
+<summary><b>Does it need administrator rights?</b></summary>
 
-**Does it work on macOS or Linux?** No. It is built on Windows desktops, UI Automation and
+No. It installs and runs as you.
+
+</details>
+<details>
+<summary><b>Does it work on macOS or Linux?</b></summary>
+
+No. It is built on Windows desktops, UI Automation and
 Windows' own OCR and media stack.
 
-**Can I watch the agent work?** Yes. `clippy headless off` makes tools work on your screen, or
+</details>
+<details>
+<summary><b>Can I watch the agent work?</b></summary>
+
+Yes. `clippy headless off` makes tools work on your screen, or
 ask for pictures with `clippy screenshot` and videos with `clippy record`.
 
-**Does the agent see my screen?** Only when it asks for `desktop=real` or you turned headless
+</details>
+<details>
+<summary><b>Does the agent see my screen?</b></summary>
+
+Only when it asks for `desktop=real` or you turned headless
 off, and never your private windows.
 
-**Which browsers work?** Any browser of the Chromium or Firefox family: Edge, Chrome, Brave,
+</details>
+<details>
+<summary><b>Which browsers work?</b></summary>
+
+Any browser of the Chromium or Firefox family: Edge, Chrome, Brave,
 Vivaldi, Opera, Arc, Firefox, LibreWolf, Zen and others. clippy's browser gets a profile of its
 own for each, so your own browser's sign-ins and history stay out of it.
 
-**Which apps work?** Anything that exposes its controls to Windows works best: Win32, WinForms,
+</details>
+<details>
+<summary><b>Which apps work?</b></summary>
+
+Anything that exposes its controls to Windows works best: Win32, WinForms,
 WPF, WinUI, Electron and browsers. Apps that draw everything themselves (games, canvases, some Qt
 apps) are read with `ocr` and pictures.
 
 **Windows warned me about the download.** The release is not code-signed yet. Check the zip with
 `gh attestation verify`, or build from source.
+
+</details>
 
 ## License
 
