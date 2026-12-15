@@ -20,7 +20,7 @@ and never moves your pointer.
 |---|---|
 | `crates/clippy-desktop` | The library and `clippy.exe` |
 | `crates/clippy-desktop/src/tools` | One module per group of tools; `schema.rs` is what an agent reads |
-| `crates/clippy-desktop/src/private.rs`, `gate.rs` | The private-window rules and the purchase question |
+| `crates/clippy-desktop/src/private.rs`, `gate.rs` | The private-window rules and the questions to the owner (spend, post, send, upload) |
 | `crates/clippy-desktop/src/mcp.rs`, `worker.rs` | The MCP server and its per-desktop threads |
 | `crates/clippy-ghost` | The helper DLL for ghost apps |
 

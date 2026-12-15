@@ -1,22 +1,20 @@
 <p align="center">
-  <img src="assets/banner.svg" width="820" alt="clippy: eyes and hands on the Windows desktop for AI agents">
+  <img src="assets/hero.webp" alt="clippy. Your AI agent gets its own Windows desktop. You keep yours.">
 </p>
 
 <p align="center">
-  <a href="https://github.com/tutlouise/clippy/actions/workflows/ci.yml"><img src="https://github.com/tutlouise/clippy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/tutlouise/clippy/releases/latest"><img src="https://img.shields.io/github/v/release/tutlouise/clippy?color=5eead4" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5eead4" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-60a5fa" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/protocol-MCP-b6c2d6" alt="Model Context Protocol">
+  <a href="https://github.com/tutlouise/clippy/releases/latest"><img src="https://img.shields.io/github/v/release/tutlouise/clippy?style=flat-square&label=release&labelColor=0d1420&color=5eead4" alt="Latest release"></a>
+  <a href="https://github.com/tutlouise/clippy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tutlouise/clippy/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0d1420" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5eead4?style=flat-square&labelColor=0d1420" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-60a5fa?style=flat-square&labelColor=0d1420" alt="Windows 10 and 11">
+  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-server%20%2B%20CLI-b6c2d6?style=flat-square&labelColor=0d1420" alt="Model Context Protocol server and command line"></a>
 </p>
 
-<h3 align="center">Give your AI agent its own Windows desktop. Keep yours.</h3>
-
-clippy is an [MCP](https://modelcontextprotocol.io) server that lets Claude Code, Codex, Cursor
-and other agents open, read and drive real Windows apps on a **hidden desktop**. Your screen, your
-pointer and your keyboard stay yours while it works.
-
-It is one 2.8 MB Rust program. No account, no cloud, no telemetry.
+<p align="center">
+  An <a href="https://modelcontextprotocol.io">MCP</a> server that lets <b>Claude Code, Codex, Cursor</b> and other agents<br>
+  open, read and drive real Windows apps and browsers on a <b>hidden desktop</b>.<br>
+  Your screen, pointer and keyboard stay yours. One 3.1 MB Rust program. No account, no cloud, no telemetry.
+</p>
 
 <p align="center">
   <a href="#quick-start"><b>Quick start</b></a> ·
@@ -106,7 +104,7 @@ and are blacked out of every picture and recording. Password fields are never re
 <td width="50%" valign="top">
 <img src="assets/icons/small.svg" width="44" alt=""><br>
 <b>Small</b><br>
-One 2.8 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install, no
+One 3.1 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install, no
 account, nothing sent anywhere.
 </td>
 </tr>
@@ -150,16 +148,16 @@ clippy shows you what is going out and waits for your Yes.
 
 ## How it compares
 
-| | clippy | Screenshot-and-click tools | Browser-only tools |
+| | **clippy** | Screenshot-and-click tools | Browser-only tools |
 |---|---|---|---|
-| Works with desktop apps | Yes | Yes | No |
-| Your mouse and keyboard stay free | Yes | No | Yes |
-| How a window is read | Text with refs; pictures when asked | A picture at every step | Page text |
-| Covered or minimized windows | Work | Do not | Not applicable |
-| Private windows kept from the model | Yes | Whatever is on screen is sent | Not applicable |
-| Asks you before a purchase or a post | Yes | Varies | Varies |
-| Browsers | Any on the PC: Edge, Chrome, Brave, Firefox and others | Whatever is on screen | Usually one |
-| Runs on | Windows | Varies | Anywhere |
+| Works with desktop apps | **Yes** | Yes | No |
+| Your mouse and keyboard stay free | **Yes** | No | Yes |
+| How a window is read | **Text with refs; pictures when asked** | A picture at every step | Page text |
+| Covered or minimized windows | **Work** | Do not | Not applicable |
+| Private windows kept from the model | **Yes** | Whatever is on screen is sent | Not applicable |
+| Asks you before a purchase or a post | **Yes** | Varies | Varies |
+| Browsers | **Any on the PC: Edge, Chrome, Brave, Firefox and others** | Whatever is on screen | Usually one |
+| Runs on | **Windows** | Varies | Anywhere |
 
 ## Install
 
@@ -296,14 +294,16 @@ private apps can never be lent.
 | Enter on a chat site (Discord, Slack, WhatsApp and others) | The site and the message |
 | A file going up to a site | The file's name, size and folder, and the site |
 
-A long text shows its start, its end and its length. A No holds for 5 minutes for that same
-question. A file or a picture reaches a page only through `web action=upload`: a drag from
+A long text shows its start, its end and its length. A No to a post, a send or an upload holds
+for 5 minutes for that same question. A file or a picture reaches a page only through `web action=upload`: a drag from
 another window and a paste of a copied file are refused. A browser's developer tools are off
 limits, because script typed there would press anything unasked.
 
 `clippy asks` lists them. `clippy asks post off` and `clippy asks upload off` turn those two off.
 Only you can do that, from your own terminal (Windows Terminal or PowerShell): an agent's shell,
-a script and an editor's terminal are refused. The spend question has no off switch.
+a terminal clippy started, a script and an editor's terminal are refused. That guards against an
+agent's own command, not against a program that edits clippy's settings file. The spend question
+has no off switch.
 
 **Know the limits.** The questions guard against a mistaken or misled agent using clippy's own
 tools. They are not a wall against a program that sets out to get round them: an agent that also
@@ -387,7 +387,9 @@ clippy is built so an agent can work on a PC that is also *your* PC. It keeps yo
 out of what the agent sees and puts you in front of the things that cost money.
 
 - **Private windows.** Known password managers, any browser running on your own profile, and apps
-  you add to the private list are shown as `[private]` and nothing more. Their pixels are blacked
+  you add to the private list are shown as `[private]` and nothing more. The list is the
+  `CLIPPY_PRIVATE` environment variable, program names separated by `;`
+  (`setx CLIPPY_PRIVATE "Signal.exe;Telegram.exe"`, then restart your agent). Their pixels are blacked
   out of screenshots, OCR and recordings. Password fields are never read anywhere. Your own
   browser is the one thing here you can lend, by your Yes on a box, for 10 minutes.
 - **Clipboard.** A copy a password manager marked as private is never read.
@@ -412,8 +414,8 @@ out of what the agent sees and puts you in front of the things that cost money.
 
 Other things you should know before you run it:
 
-- **The purchase question is a best effort.** It recognises buttons by their words, in several
-  languages. A site can word a button in a way it does not know.
+- **The questions are a best effort.** They recognise buttons by their words, in several
+  languages. A site can word a button in a way they do not know.
 - **What the agent reads can steer it.** Text in a window or on a web page goes to the model.
   clippy cannot stop a page from telling your agent what to do.
 - **The browser's local port.** While clippy's browser runs, it listens on a local DevTools
@@ -423,7 +425,8 @@ Other things you should know before you run it:
 - **You cannot see the hidden desktop.** `clippy apps` lists what runs there, and
   `clippy screenshot` shows it.
 - **The helper DLL** (`clippy_ghost.dll`) is loaded into ghost apps through a window-event hook.
-  It only acts in a process clippy started, and all it does is cloak that app's windows. Its
+  It only acts in a process clippy started, and all it does is keep that app's windows cloaked
+  and off your monitors. Its
   source is [one file](crates/clippy-ghost/src/lib.rs).
 - **Do not start online games through clippy.** A game with anti-cheat can treat any helper DLL
   in its process as tampering. clippy does not know which games those are.
@@ -463,7 +466,7 @@ Measured on one desktop PC (Windows 11, release build).
 - `ocr` uses the OCR languages installed in Windows.
 - `record` needs Media Foundation (on Windows N editions: the Media Feature Pack). An app's own
   sound needs Windows 11.
-- Building from source needs Rust 1.89 or later.
+- Building from source needs Rust; `rustup` installs the version `rust-toolchain.toml` names.
 
 ## Roadmap
 

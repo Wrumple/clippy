@@ -17,6 +17,11 @@ jobs:
         target: [x86_64-pc-windows-msvc]
     steps:
       - uses: actions/checkout@v4
+      - name: Tag matches the crate version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path crates/clippy-desktop/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("${{ github.ref_name }}" -ne "v$v") { throw "tag ${{ github.ref_name }} but clippy-desktop is $v" }
       - name: Toolchain
         run: |
           rustup toolchain install
@@ -31,7 +36,7 @@ jobs:
         run: |
           $name = "clippy-${{ github.ref_name }}-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/clippy.exe", "target/${{ matrix.target }}/release/clippy_ghost.dll", LICENSE, THIRD-PARTY-NOTICES.md, README.md $name
+          Copy-Item "target/${{ matrix.target }}/release/clippy.exe", "target/${{ matrix.target }}/release/clippy_ghost.dll", LICENSE, THIRD-PARTY-NOTICES.md, README.md, CHANGELOG.md, SECURITY.md $name
           Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
           (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File "$name.zip.sha256" -Encoding ascii
       - uses: actions/attest-build-provenance@v2

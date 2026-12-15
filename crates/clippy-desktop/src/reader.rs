@@ -1250,8 +1250,8 @@ mod tests {
                 "https://www.ebay.com/itm/256712345678",
             ),
             (
-                "https://anchorage.craigslist.org/grd/d/anchorage-toro/7801234567.html",
-                "https://anchorage.craigslist.org/grd/d/anchorage-toro/7801234567.html",
+                "https://portland.craigslist.org/grd/d/portland-toro/7801234567.html",
+                "https://portland.craigslist.org/grd/d/portland-toro/7801234567.html",
             ),
             (
                 "https://Example.com/p?id=7&utm_source=x&fbclid=abc&page=2#reviews",
@@ -1322,7 +1322,7 @@ mod tests {
 
     #[test]
     fn a_grid_of_listings_reads_one_to_a_line_and_a_repeated_line_once() {
-        let long = |n: &str| format!("{n}, $100, reduced from $200, Anchorage, AK (runs great)");
+        let long = |n: &str| format!("{n}, $100, reduced from $200, Portland, OR (runs great)");
         let items = vec![
             it(0, Kind::Block, "Marketplace"),
             // two listings side by side on one visual row

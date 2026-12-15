@@ -733,9 +733,16 @@ fn window_pic_in(w: &Win, exact: bool, recording: bool) -> Result<Option<Pic>, S
         // for real (a film's dark scene, a game's loading screen, a black terminal), and
         // refusing left the agent blind on exactly those.
         let how = if img.black() {
-            format!(
-                "drawn by the window on the hidden desktop, and it is BLACK: if the app never draws here, {BLACK}. Or: {GHOST_HINT}"
-            )
+            // the AI session is an extension's: plain clippy has none to offer
+            if crate::ext::ext().session.is_some() {
+                format!(
+                    "drawn by the window on the hidden desktop, and it is BLACK: if the app never draws here, {BLACK}. Or: {GHOST_HINT}"
+                )
+            } else {
+                format!(
+                    "drawn by the window on the hidden desktop, and it is BLACK: if the app never draws here, {GHOST_HINT}"
+                )
+            }
         } else if !win::still_on_hidden(&w.class) && img.blank_body_in(body) {
             format!(
                 "drawn by the window on the hidden desktop, and it is BLANK (one colour under its title): if the app shows more than that, {GHOST_HINT}"

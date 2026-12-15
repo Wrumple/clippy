@@ -14,11 +14,16 @@ clippy makes these promises. A way to break one is a security bug:
   private list) has its content shown: in `ui_tree`, `find_elements`, `ocr`, a screenshot, a
   recording, a window title or the clipboard.
 - A password field's value is read.
-- A press that spends money goes through with no question to the owner, or the question can be
-  answered by the agent.
-- The question names a different site or button than the one being pressed.
+- A press that spends money, posts or sends as the owner, or a file going up to a site, goes
+  through with no question to the owner, or the question can be answered by the agent.
+- The question names a different site, button or text than the one going out.
+- A private window is typed into, clicked or driven by a clippy tool.
+- The owner's own browser is read or driven without their Yes to lend it, after the 10 minutes,
+  or while it shows one of its own pages (settings, passwords, history, extensions).
+- `clippy asks post off` or `upload off` is taken from an agent's own command or from a shell
+  that clippy started.
 - A tool reaches the owner's own desktop (their screen, pointer or keyboard) without
-  `desktop=real` and with headless on. By design these do appear there: the purchase question,
+  `desktop=real` and with headless on. By design these do appear there: the questions,
   the browser when the owner is asked to sign in (`web action=owner`), and ghost apps, which
   run on the owner's desktop cloaked.
 - The helper DLL acts in a process clippy did not start.
@@ -43,5 +48,5 @@ clippy is not a sandbox, and says so. These are known limits, not bugs:
 Release zips are built by GitHub Actions from the tagged source and carry a build attestation:
 
 ```console
-gh attestation verify clippy-v0.1.0-x86_64-pc-windows-msvc.zip -R tutlouise/clippy
+gh attestation verify clippy-<version>-x86_64-pc-windows-msvc.zip -R tutlouise/clippy
 ```

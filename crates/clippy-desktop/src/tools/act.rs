@@ -719,7 +719,7 @@ fn act_keys(
                 format!("typed {} characters", t.chars().count())
             }
             _ => {
-                keys_checked(ctx, top, &list, fixed.as_ref(), &mut |k| {
+                keys_checked(ctx, top, &list, fixed.as_ref(), false, &mut |k| {
                     hinput::press_combo(h, k)?;
                     std::thread::sleep(Duration::from_millis(30));
                     Ok(())
@@ -1562,20 +1562,39 @@ fn focus_after_move(
 }
 
 /// Press `list` one key at a time with `press`, each Enter / Space checked against the focus it
-/// lands on as it is pressed (gate.rs): the keys before it have gone through by then.
+/// lands on as it is pressed (gate.rs): the keys before it have gone through by then. On the
+/// owner's screen (`on_screen`) keys go to whatever is in front: a key that brings another window
+/// forward may only end the list, and before each later key the window in front must still be
+/// `top`, the one every check looks at.
 fn keys_checked(
     ctx: &mut Ctx,
     top: HWND,
     list: &[String],
     fixed: Option<&uia::Node>,
+    on_screen: bool,
     press: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
+    if on_screen && let Some(k) = crate::gate::switch_before_end(list) {
+        return Err(format!(
+            "{k} brings another window forward: send it last, and the keys for that window in a new call, which checks it"
+        ));
+    }
     if let Some(why) = keys_refusal(ctx, top, list) {
         return Err(why.into());
     }
     let mut last: Option<uia::Node> = None;
     let mut moved = true;
     for (i, k) in list.iter().enumerate() {
+        if on_screen && i > 0 {
+            std::thread::sleep(Duration::from_millis(60));
+            if still_front(top).is_err() {
+                return Err(format!(
+                    "pressed {}; then the window in front changed, so {} and the keys after it were not pressed. A new call checks the window now in front",
+                    list[..i].join(", "),
+                    k
+                ));
+            }
+        }
         // Alt+letter presses the control whose access key it is, wherever the focus is
         if let Some(letter) = crate::gate::access_key_letter(k)
             && web_or_store(top)
@@ -1627,10 +1646,59 @@ fn keys_checked(
             // where the focus is before the key moves it: the next check waits for it to leave
             last = focus_now(ctx, top, Duration::ZERO)?;
         }
-        press(k)?;
+        press(k).map_err(|e| {
+            if i > 0 {
+                format!("pressed {}; then {e}", list[..i].join(", "))
+            } else {
+                e
+            }
+        })?;
         moved = moves_focus(k);
     }
     Ok(())
+}
+
+/// Whether the window in front is still `top` (keys and text sent to the owner's screen go to
+/// whatever is in front: one that came forward meanwhile, by a key or the owner's click, gets
+/// none of the rest).
+fn still_front(top: HWND) -> Result<(), String> {
+    let mut fg = win::foreground();
+    if fg == 0 {
+        // no window is in front for a moment while one is being activated
+        std::thread::sleep(Duration::from_millis(50));
+        fg = win::foreground();
+    }
+    if win::root_of(HWND(fg as *mut _)) == top {
+        Ok(())
+    } else {
+        Err("the window in front changed: the rest was not sent. A new call checks the window now in front".into())
+    }
+}
+
+/// The last look before a key (`Some`) or a typed piece (`None`) goes to the owner's screen,
+/// made at the press itself: the window in front is still `top`'s, and a browser's file picker
+/// that an earlier key opened (it is owned by the browser's window, so `top`'s too) takes only
+/// the keys that leave it (gate.rs).
+fn at_press(top: HWND, key: Option<&str>) -> Result<(), String> {
+    still_front(top)?;
+    if in_file_picker(HWND(win::foreground() as *mut _))
+        && key.is_none_or(|k| !crate::gate::picker_key_allows(k))
+    {
+        return Err(crate::gate::PICKER.into());
+    }
+    Ok(())
+}
+
+/// The window under screen point x,y is still `before` once the checks on it are done (one of
+/// them may have waited on the owner's answer): a window that came there meanwhile gets no click.
+fn still_under(before: HWND, x: i32, y: i32) -> Result<(), String> {
+    if own_top(window_from_point(x, y)) == before {
+        Ok(())
+    } else {
+        Err(format!(
+            "the window at {x},{y} changed while it was checked: nothing was pressed. A new call checks what is there now"
+        ))
+    }
 }
 
 /// Type `text` with `typ`, piece by piece: before each newline the focus is checked as an
@@ -1811,6 +1879,7 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
     let done = match action.as_str() {
         "click" | "double_click" | "right_click" | "middle_click" => {
             let (x, y) = target.ok_or("give x and y (or ref)")?;
+            let before = own_top(window_from_point(x, y));
             check_at(x, y)?;
             let (button, count) = match action.as_str() {
                 "double_click" => ("left", 2),
@@ -1823,6 +1892,7 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             } else if !checked {
                 point_refusal(ctx, x, y, &action)?;
             }
+            still_under(before, x, y)?;
             crate::input::click(x, y, button, count)?;
             // a right-click opens a menu where the pointer is: leave it there
             if restore && action != "right_click" {
@@ -1840,6 +1910,10 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
         "drag" => {
             let from = target.ok_or("give x and y (or ref) to start from")?;
             let to = point(ctx, a, "to_x", "to_y")?.ok_or("give to_x and to_y")?;
+            let before = (
+                own_top(window_from_point(from.0, from.1)),
+                own_top(window_from_point(to.0, to.1)),
+            );
             check_at(from.0, from.1)?;
             check_at(to.0, to.1)?;
             drag_refusal(
@@ -1849,6 +1923,8 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             // a drag that starts or ends on a button is a click on it
             spend_check_at(ctx, win::window_at(from.0, from.1), from.0, from.1)?;
             spend_check_at(ctx, win::window_at(to.0, to.1), to.0, to.1)?;
+            still_under(before.0, from.0, from.1)?;
+            still_under(before.1, to.0, to.1)?;
             crate::input::drag(from, to, "left")?;
             format!("dragged {},{} to {},{}", from.0, from.1, to.0, to.1)
         }
@@ -1872,6 +1948,7 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             let top = win::root_of(HWND(win::foreground() as *mut _));
             refuse_address_bar(ctx, top)?;
             type_checked(ctx, top, t, None, &mut |piece| {
+                at_press(top, None)?;
                 crate::input::type_text(piece)
             })?;
             format!("typed {} characters", t.chars().count())
@@ -1888,12 +1965,8 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             };
             let top = win::root_of(HWND(win::foreground() as *mut _));
             refuse_address_bar(ctx, top)?;
-            let mut first = true;
-            keys_checked(ctx, top, &list, None, &mut |k| {
-                if !first {
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-                first = false;
+            keys_checked(ctx, top, &list, None, true, &mut |k| {
+                at_press(top, Some(k))?;
                 crate::input::press_combo(k)
             })?;
             format!("pressed {}", list.join(", "))
@@ -2059,7 +2132,7 @@ fn input_hidden(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
             };
             let h = keys_to(a)?;
             refuse_address_bar(ctx, win::root_of(h))?;
-            keys_checked(ctx, win::root_of(h), &list, None, &mut |k| {
+            keys_checked(ctx, win::root_of(h), &list, None, false, &mut |k| {
                 hinput::press_combo(h, k)?;
                 std::thread::sleep(Duration::from_millis(30));
                 Ok(())

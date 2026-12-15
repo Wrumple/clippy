@@ -544,7 +544,9 @@ fn launch_line(ctx: &mut Ctx, a: &Value, judge: bool) -> R {
             if step == NoPicture::BlackNote {
                 note = format!(
                     "\nIt draws BLACK here (GPU / DirectX / WebView2). A Chromium browser is pictured live on a hidden desktop when it is named plainly (msedge.exe <page>: launch gives it a DevTools port on a profile of clippy's own). {}",
-                    if super::session_ready() {
+                    if crate::ext::ext().session.is_none() {
+                        "Another app that draws with the graphics card runs as a ghost app: launch ... desktop=ghost"
+                    } else if super::session_ready() {
                         "Start it in the AI session: launch ... desktop=session"
                     } else {
                         "The AI session isn't running: session action=status says what is missing (setup is the owner's one elevated step)"

@@ -1416,6 +1416,32 @@ fn combo(k: &str) -> String {
     mods.join("+")
 }
 
+/// Whether a key combo hands the front to another window by Windows' own keys (pure): any
+/// Windows-key combo (Win opens Start, Win+1 brings an app forward), Alt+Tab, Alt+Esc, Ctrl+Esc
+/// and Alt+F4 (the window goes and the next comes forward). On the owner's screen it may only
+/// end a list: a key after it would land in a window no check looked at.
+pub fn switches_window(combo: &str) -> bool {
+    let keys = keys_of(combo);
+    let any = |names: &[&str]| keys.iter().any(|k| names.contains(&k.as_str()));
+    let win = any(&["win", "lwin", "rwin", "windows", "meta", "super", "cmd"])
+        || keys
+            .iter()
+            .any(|k| matches!(crate::input::vk_of(k), Some(0x5B | 0x5C)));
+    let alt = any(&["alt", "menu", "lalt", "ralt", "leftalt", "rightalt"]);
+    let ctrl = any(&["ctrl", "control", "lctrl", "rctrl", "leftctrl", "rightctrl"]);
+    let esc = any(&["esc", "escape"]);
+    win || (alt && (esc || any(&["tab", "f4"]))) || (ctrl && esc)
+}
+
+/// The first key of `list` that hands the front to another window with keys after it (pure).
+pub fn switch_before_end(list: &[String]) -> Option<&str> {
+    let n = list.len();
+    list.iter()
+        .take(n.saturating_sub(1))
+        .find(|k| switches_window(k))
+        .map(String::as_str)
+}
+
 /// Whether a key closes a tab or the window of a browser of `family`, quits it, or brings a
 /// closed tab or window back: never sent to the owner's lent browser (pure). Both families:
 /// Ctrl+W, Ctrl+Shift+W, Ctrl+F4, Alt+F4, Ctrl+Shift+T, Ctrl+Q, Ctrl+Shift+Q; Opera's Exit is
@@ -2415,6 +2441,48 @@ fn test_answer(text: &str) -> Option<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_that_brings_another_window_forward_only_ends_a_list() {
+        for k in [
+            "alt+tab",
+            "Alt+Shift+Tab",
+            "ctrl+alt+tab",
+            "alt+esc",
+            "ctrl+esc",
+            "alt+f4",
+            "win",
+            "win+1",
+            "LWin+d",
+            "windows+tab",
+        ] {
+            assert!(switches_window(k), "{k}");
+        }
+        for k in [
+            "tab",
+            "shift+tab",
+            "ctrl+tab",
+            "esc",
+            "enter",
+            "alt+d",
+            "ctrl+f4",
+            "f4",
+        ] {
+            assert!(!switches_window(k), "{k}");
+        }
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            switch_before_end(&l(&["alt+tab", "enter"])),
+            Some("alt+tab")
+        );
+        assert_eq!(
+            switch_before_end(&l(&["ctrl+a", "win+2", "x"])),
+            Some("win+2")
+        );
+        assert_eq!(switch_before_end(&l(&["ctrl+a", "alt+tab"])), None);
+        assert_eq!(switch_before_end(&l(&["alt+tab"])), None);
+        assert_eq!(switch_before_end(&l(&[])), None);
+    }
 
     #[test]
     fn the_presses_that_spend_are_known_and_the_ones_that_only_look_like_it_are_not() {

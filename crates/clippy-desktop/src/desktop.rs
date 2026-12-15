@@ -239,6 +239,32 @@ pub fn agent_env(get: &dyn Fn(&str) -> Option<String>) -> bool {
         .any(|k| get(k).is_some_and(|v| !v.trim().is_empty()))
 }
 
+/// Whether this same program (by `me`'s file name, or `brand_exe`, its released name) is above
+/// process `me` (pure): a command typed into a shell that clippy itself started (`launch`) is the
+/// agent's, whatever program hosts the agent, and a copy under another name changes nothing.
+pub fn own_above(table: &[crate::private::Proc], me: u32, brand_exe: &str) -> bool {
+    let Some(mine) = table.iter().find(|p| p.pid == me) else {
+        return false;
+    };
+    let own = mine.name.to_ascii_lowercase();
+    let brand = brand_exe.to_ascii_lowercase();
+    let mut at = mine.ppid;
+    for _ in 0..24 {
+        let Some(p) = table.iter().find(|p| p.pid == at && p.pid != me) else {
+            return false;
+        };
+        let name = p.name.to_ascii_lowercase();
+        if name == own || name == brand {
+            return true;
+        }
+        if p.ppid == at || p.ppid == 0 {
+            return false;
+        }
+        at = p.ppid;
+    }
+    false
+}
+
 /// Whether an editor that runs an agent ([`IDE_EXES`]) is above process `me` (pure).
 pub fn ide_above(table: &[crate::private::Proc], me: u32) -> bool {
     let mut at = me;
@@ -306,9 +332,10 @@ fn stdin_is_console() -> bool {
 
 /// Whether THIS process may have been started by a coding agent (its shell tool, or as its MCP
 /// server), rather than typed by a person in their own terminal: an agent above it, an agent's
-/// mark in its environment, an editor that runs agents above it, a broken chain of parents, or
-/// input that is no console. Guards the owner's own settings against an agent's command, not
-/// against a program that edits the settings file.
+/// mark in its environment, an editor that runs agents above it, clippy itself above it (a
+/// shell `launch` started), a start on a hidden desktop, a broken chain of parents, or input
+/// that is no console. Guards the owner's own settings against an agent's command, not against
+/// a program that edits the settings file.
 pub fn started_by_agent() -> bool {
     let table = crate::private::snapshot();
     let me = std::process::id();
@@ -316,6 +343,8 @@ pub fn started_by_agent() -> bool {
         || agent_env(&|k| std::env::var(k).ok())
         || find_agent(&table, me, &console_pids(), &[]).is_some()
         || ide_above(&table, me)
+        || own_above(&table, me, &crate::ext::brand().exe())
+        || on_hidden()
         || orphaned(&table, me, &crate::private::created)
 }
 
@@ -1443,6 +1472,25 @@ mod tests {
         ];
         assert!(!ide_above(&table, 4));
         assert!(ide_above(&table, 12));
+        assert!(
+            !own_above(&table, 4, "clippy.exe"),
+            "typed in the owner's terminal"
+        );
+        assert!(!own_above(&table, 6, "clippy.exe"));
+        let launched = vec![
+            row(1, 0, "explorer.exe"),
+            row(60, 1, "goose.exe"), // an agent host clippy doesn't know by name
+            row(61, 60, "clippy.exe"), // its MCP server
+            row(62, 61, "cmd.exe"),  // a shell the agent had clippy launch
+            row(63, 62, "Clippy.exe"), // the command typed there by the agent's keys
+            row(64, 62, "c.exe"),    // a copy of it under another name
+        ];
+        assert!(own_above(&launched, 63, "clippy.exe"));
+        assert!(own_above(&launched, 64, "clippy.exe"), "a renamed copy");
+        assert!(
+            !own_above(&launched, 61, "clippy.exe"),
+            "the server itself has no clippy above it"
+        );
         assert!(
             !ide_above(&table, 10),
             "the editor itself is no agent above it"
