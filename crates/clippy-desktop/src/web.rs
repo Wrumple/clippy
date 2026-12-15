@@ -2152,7 +2152,12 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].1.name, "a.jpg");
         assert_eq!(one[0].1.size, 5);
-        assert_eq!(one[0].1.folder, s(&dir));
+        // the folder as Windows names it in full (a runner's temp folder is an 8.3 short name)
+        let full = s(&std::fs::canonicalize(&dir).unwrap());
+        assert_eq!(
+            one[0].1.folder,
+            full.strip_prefix("\\\\?\\").unwrap_or(&full)
+        );
         let two = upload_files(&json!({"files": [s(&a), s(&b)]})).unwrap();
         assert_eq!(two[1].1.name, "b b.png");
         for (args, said) in [
@@ -3242,7 +3247,8 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
             if let Some(u) = at.as_ref().filter(|u| u.ends_with("two.html")) {
                 break (u.clone(), main);
             }
-            if t0.elapsed() > Duration::from_secs(20) {
+            // a cold start of Firefox took 12 s on a CI runner: room for a second one
+            if t0.elapsed() > Duration::from_secs(60) {
                 break (at.unwrap_or_default(), main);
             }
             std::thread::sleep(Duration::from_millis(250));
