@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+Security hardening across browser profile detection, input gates, and lent-window isolation:
+
+### Closed
+
+- **Browser command-line parsing:** replaced manual string scanning with Windows `CommandLineToArgvW` tokenization so mid-token quotes, flags embedded inside quoted URLs, single-quoted switches, bare `--` terminators, and shell wrappers cannot bypass the owner-profile privacy wall or Edge's `msImplicitSignin` guard (`--enable-features` overrides, trailing empty `--disable-features`, and renamed Edge executables detected via PE metadata / sibling DLLs are refused).
+- **Profile ownership checks:** `profile_owners` now fails closed when Chromium `Local State` exceeds 8 MB and always inspects Firefox/Gecko ownership files even when a `Local State` file exists.
+- **Multi-key combo gates:** preserved all non-modifier keys in combo parsing so trailing keys like `+capslock` can no longer mask DevTools (`F12`), close (`Ctrl+W`, `Alt+F4`), paste (`Ctrl+V`), access-key, or focus-move checks.
+- **Browser address-bar & lent-window protection:** blocked `Ctrl+L`, `Alt+D`, and `F6` on browsers, re-checked address-bar focus after focus-moving keys and `\t`, treated Omnibox/urlbar result popups as address bars, refused force-focusing lent browsers, and stripped `user@`, `:port`, trailing `.`, and `\` when matching password-manager hosts such as `passwords.google.com`.
+
 ## 0.2.0
 
 Any browser, posting for you with your Yes, your own browser on loan, and a PC that can be locked.

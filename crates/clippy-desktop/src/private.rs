@@ -247,6 +247,77 @@ pub enum Family {
     Gecko,
 }
 
+/// Whether a program's PE version strings identify Microsoft Edge (not WebView2).
+fn is_edge_by_version(orig: &str, product: &str) -> bool {
+    let o = orig.trim().to_ascii_lowercase();
+    if matches!(o.as_str(), "msedge.exe" | "msedge_proxy.exe") {
+        return true;
+    }
+    let p = product.trim().to_ascii_lowercase();
+    p.contains("microsoft edge") && !p.contains("webview")
+}
+
+/// Whether `dir` (or a version folder directly under it) carries the DLL pair beside Microsoft
+/// Edge (`msedge_elf.dll` + `msedge.dll`).
+fn has_edge_dlls(dir: &std::path::Path) -> bool {
+    let here = |d: &std::path::Path| d.join("msedge_elf.dll").is_file() && d.join("msedge.dll").is_file();
+    let version_dir = |n: &str| {
+        let parts: Vec<&str> = n.split('.').collect();
+        parts.len() >= 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    here(dir)
+        || std::fs::read_dir(dir).is_ok_and(|rd| {
+            rd.flatten().take(400).any(|e| {
+                e.file_type().is_ok_and(|t| t.is_dir())
+                    && version_dir(&e.file_name().to_string_lossy())
+                    && here(&e.path())
+            })
+        })
+}
+
+/// Whether the program file at `path` is Microsoft Edge (by name, PE version metadata, or the
+/// `msedge_elf.dll` + `msedge.dll` pair beside it / in a version subfolder), never WebView2.
+pub fn is_edge_file(path: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let file = std::path::Path::new(path);
+    let Some(name) = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if is_webview(&name) {
+        return false;
+    }
+    if matches!(name.as_str(), "msedge.exe" | "msedge_proxy.exe") {
+        return true;
+    }
+    let key = path.to_ascii_lowercase();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&v) = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return v;
+    }
+    let by_ver = version_strings(path).is_some_and(|(o, p, _)| is_edge_by_version(&o, &p));
+    let by_dll = !by_ver && file.parent().is_some_and(has_edge_dlls);
+    let v = by_ver || by_dll;
+    let mut s = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if s.len() > 1024 {
+        s.clear();
+    }
+    s.insert(key, v);
+    v
+}
+
 /// A browser's family by its program's name (lower or any case), None for no browser of the list.
 pub fn family_of_name(name: &str) -> Option<Family> {
     let n = name.to_ascii_lowercase();
@@ -523,21 +594,523 @@ fn is_gecko(name: &str) -> bool {
     )
 }
 
-/// A switch's value starting at `at` in `cmd`: up to the closing quote when the value (or the
-/// whole argument, `open`) is quoted, else up to the next space or quote.
-fn value_at(cmd: &str, at: usize, open: Option<char>) -> String {
-    let rest = &cmd[at..];
-    if let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        return rest[1..].split(q).next().unwrap_or("").to_string();
+/// Basename of a program path, lower case with `.exe` ensured.
+fn exe_name_of(prog: &str) -> String {
+    let p = prog.trim().trim_matches('"');
+    let base = p
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(p)
+        .to_ascii_lowercase();
+    if base.ends_with(".exe") {
+        base
+    } else {
+        format!("{base}.exe")
     }
-    match open {
-        Some(q) => rest.split(q).next().unwrap_or("").to_string(),
-        None => rest
-            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-            .next()
-            .unwrap_or("")
-            .to_string(),
+}
+
+/// Basename stem of a program path, lower case without `.exe`.
+fn exe_stem(prog: &str) -> String {
+    let exe = exe_name_of(prog);
+    exe.strip_suffix(".exe").unwrap_or(&exe).to_string()
+}
+
+/// Split `s` on unquoted `sep` characters, respecting double quotes (`"`).
+fn split_cmd_segments(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut quoted = false;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '&' | '|' | ';' if !quoted => {
+                let seg = s[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
     }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Extract the raw command tail after `cmd /c` (or `/k`, `/r`), unwrapping one outer pair of
+/// double quotes when they wrap the whole command rather than a single quoted executable path.
+fn cmd_inner_line(cmd: &str) -> Option<&str> {
+    let mut i = 0;
+    let b = cmd.as_bytes();
+    let mut quoted = false;
+    let mut first_word = true;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() {
+            if b[i] == b'"' {
+                quoted = !quoted;
+            } else if !quoted && b[i].is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        let tok = &cmd[start..i];
+        if first_word {
+            first_word = false;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("/c")
+            || tok.eq_ignore_ascii_case("/k")
+            || tok.eq_ignore_ascii_case("/r")
+        {
+            let rest = cmd[i..].trim();
+            if rest.is_empty() {
+                return None;
+            }
+            if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+                let inner = &rest[1..rest.len() - 1];
+                let unwrap = if inner.starts_with('"') {
+                    true
+                } else if !inner.contains('"') {
+                    !(inner.to_ascii_lowercase().ends_with(".exe")
+                        || std::path::Path::new(inner).is_file())
+                } else {
+                    let first = inner.split('"').next().unwrap_or("");
+                    !(first.to_ascii_lowercase().ends_with(".exe")
+                        || std::path::Path::new(first).is_file())
+                };
+                return Some(if unwrap { inner } else { rest });
+            }
+            return Some(rest);
+        }
+        // Other cmd switches (`/q`, `/d`, `/s`, `/v:off`, `/a`, `/u`, `/e:on`, etc.)
+        if !tok.starts_with('/') {
+            return None;
+        }
+    }
+    None
+}
+
+/// Strip leading `call` / `start [title] [/switches]` from one `cmd` sub-command and return the
+/// remaining `(program, args)` parsed via Windows `CommandLineToArgvW`.
+fn strip_cmd_subcommand(sub: &str) -> Vec<String> {
+    let mut cur = sub.trim();
+    loop {
+        let mut parts = argv(cur);
+        if parts.is_empty() {
+            return parts;
+        }
+        let head = parts[0].to_ascii_lowercase();
+        if head == "call" {
+            // Advance past the `call` token in the raw subcommand string.
+            cur = cur
+                .trim_start()
+                .get(parts[0].len()..)
+                .unwrap_or("")
+                .trim_start();
+            continue;
+        }
+        if head == "start" {
+            let after_start = cur
+                .trim_start()
+                .get(parts[0].len()..)
+                .unwrap_or("")
+                .trim_start();
+            let quoted_first = after_start.starts_with('"');
+            parts.remove(0);
+            if quoted_first
+                && let Some(first) = parts.first()
+                && (first.is_empty()
+                    || (parts.len() > 1
+                        && family_of_name(&exe_name_of(first)).is_none()
+                        && !first.to_ascii_lowercase().ends_with(".exe")
+                        && !std::path::Path::new(first).is_file()))
+            {
+                parts.remove(0);
+            }
+            while parts.first().is_some_and(|a| a.starts_with('/')) {
+                let sw = parts.remove(0).to_ascii_lowercase();
+                if matches!(sw.as_str(), "/d" | "/node" | "/affinity" | "/machine")
+                    && !parts.is_empty()
+                {
+                    parts.remove(0);
+                }
+            }
+            return parts;
+        }
+        return parts;
+    }
+}
+
+/// Split a PowerShell script string into statements on unquoted `;` or `|`.
+fn split_ps_statements(script: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut start = 0;
+    let chars: Vec<(usize, char)> = script.char_indices().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let (pos, c) = chars[idx];
+        match c {
+            '\'' if !in_double => {
+                if in_single && chars.get(idx + 1).is_some_and(|&(_, n)| n == '\'') {
+                    idx += 2;
+                    continue;
+                }
+                in_single = !in_single;
+            }
+            '"' if !in_single => {
+                if in_double && chars.get(idx + 1).is_some_and(|&(_, n)| n == '"') {
+                    idx += 2;
+                    continue;
+                }
+                in_double = !in_double;
+            }
+            ';' | '|' if !in_single && !in_double => {
+                let seg = script[start..pos].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = pos + c.len_utf8();
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    let tail = script[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Tokenize one PowerShell statement, concatenating adjacent quoted and unquoted parts within a
+/// single token (supporting `'...'` and `"..."`), keeping `,` as a separate delimiter token.
+fn ps_tokens(stmt: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = stmt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' if !in_double => {
+                has = true;
+                if in_single && chars.get(i + 1) == Some(&'\'') {
+                    cur.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = !in_single;
+            }
+            '"' if !in_single => {
+                has = true;
+                if in_double && chars.get(i + 1) == Some(&'"') {
+                    cur.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_double = !in_double;
+            }
+            ',' if !in_single && !in_double => {
+                if has {
+                    out.push((std::mem::take(&mut cur), false));
+                    has = false;
+                }
+                out.push((",".into(), true));
+            }
+            c if !in_single && !in_double && c.is_whitespace() => {
+                if has {
+                    out.push((std::mem::take(&mut cur), false));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+        i += 1;
+    }
+    if has {
+        out.push((cur, false));
+    }
+    out
+}
+
+/// Extract `(program, args)` invocations from a PowerShell command line (`parts` = `argv(cmd)`).
+fn ps_invocations(parts: &[String], depth: u8) -> Vec<(String, Vec<String>)> {
+    let mut i = 1;
+    while i < parts.len() {
+        let low = parts[i].to_ascii_lowercase();
+        if matches!(low.as_str(), "-c" | "-command" | "/c" | "/command") {
+            i += 1;
+            break;
+        }
+        if matches!(low.as_str(), "-f" | "-file" | "/f" | "/file") {
+            return Vec::new();
+        }
+        if matches!(
+            low.as_str(),
+            "-executionpolicy"
+                | "-ep"
+                | "-windowstyle"
+                | "-w"
+                | "-inputformat"
+                | "-outputformat"
+                | "-workingdirectory"
+        ) {
+            i += 2;
+            continue;
+        }
+        if low.starts_with('-') || low.starts_with('/') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= parts.len() {
+        return Vec::new();
+    }
+    let script = parts[i..].join(" ");
+    let mut out = Vec::new();
+    for stmt in split_ps_statements(&script) {
+        let mut toks = ps_tokens(stmt);
+        while toks
+            .first()
+            .is_some_and(|(t, sep)| !*sep && matches!(t.as_str(), "&" | "."))
+        {
+            toks.remove(0);
+        }
+        if toks.is_empty() {
+            continue;
+        }
+        let head = toks[0].0.to_ascii_lowercase();
+        if matches!(head.as_str(), "start-process" | "saps" | "start") {
+            let mut target: Option<String> = None;
+            let mut arg_items: Vec<String> = Vec::new();
+            let mut j = 1;
+            while j < toks.len() {
+                let (ref t, is_comma) = toks[j];
+                if is_comma {
+                    j += 1;
+                    continue;
+                }
+                let tl = t.to_ascii_lowercase();
+                if matches!(tl.as_str(), "-filepath" | "-path") {
+                    if let Some((v, false)) = toks.get(j + 1) {
+                        target = Some(v.clone());
+                        j += 2;
+                        continue;
+                    }
+                } else if matches!(tl.as_str(), "-argumentlist" | "-args") {
+                    j += 1;
+                    while j < toks.len() {
+                        let (ref v, comma) = toks[j];
+                        if comma {
+                            j += 1;
+                            continue;
+                        }
+                        if v.starts_with('-')
+                            && !arg_items.is_empty()
+                            && !toks.get(j - 1).is_some_and(|(_, c)| *c)
+                        {
+                            break;
+                        }
+                        arg_items.push(v.clone());
+                        j += 1;
+                    }
+                    continue;
+                } else if tl.starts_with('-') {
+                    // Other Start-Process named parameter: skip switch (and value if present)
+                    j += 1;
+                    if !matches!(
+                        tl.as_str(),
+                        "-wait" | "-nonewwindow" | "-passthru" | "-useenvironment"
+                    ) && toks
+                        .get(j)
+                        .is_some_and(|(v, comma)| !*comma && !v.starts_with('-'))
+                    {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if target.is_none() {
+                    target = Some(t.clone());
+                } else {
+                    arg_items.push(t.clone());
+                }
+                j += 1;
+            }
+            if let Some(prog) = target {
+                // Start-Process joins ArgumentList with spaces and passes it to CreateProcess,
+                // where the child browser splits it with CommandLineToArgvW.
+                let joined = arg_items.join(" ");
+                let child_args = if joined.is_empty() {
+                    Vec::new()
+                } else {
+                    args_of(&joined)
+                };
+                out.push((prog, child_args));
+            }
+        } else {
+            let prog = toks[0].0.clone();
+            let args: Vec<String> = toks[1..]
+                .iter()
+                .filter(|(_, comma)| !*comma)
+                .map(|(t, _)| t.clone())
+                .collect();
+            let stem = exe_stem(&prog);
+            if depth < 4 && matches!(stem.as_str(), "cmd" | "powershell" | "pwsh") {
+                let mut rebuilt = vec![prog];
+                rebuilt.extend(args);
+                out.extend(browser_invocations_inner(&rebuilt.join(" "), depth + 1).0);
+            } else {
+                out.push((prog, args));
+            }
+        }
+    }
+    out
+}
+
+/// Parse `cmd` into the `(program, args)` invocations it executes, and whether it ran through a
+/// shell wrapper (`cmd`, `powershell`, `pwsh`). Direct launches use Windows `CommandLineToArgvW`
+/// verbatim (`argv`), so mid-token quotes concatenate, quoted positional arguments are never
+/// parsed as switches, single quotes are literal, and bare `--` terminates Chromium switches.
+fn browser_invocations_inner(cmd: &str, depth: u8) -> (Vec<(String, Vec<String>)>, bool) {
+    let parts = argv(cmd);
+    if parts.is_empty() {
+        return (Vec::new(), false);
+    }
+    let stem = exe_stem(&parts[0]);
+    if depth < 4 && stem == "cmd" {
+        let mut out = Vec::new();
+        if let Some(inner) = cmd_inner_line(cmd) {
+            for seg in split_cmd_segments(inner) {
+                let sub = strip_cmd_subcommand(seg);
+                if sub.is_empty() {
+                    continue;
+                }
+                let sub_stem = exe_stem(&sub[0]);
+                if matches!(sub_stem.as_str(), "cmd" | "powershell" | "pwsh") {
+                    out.extend(browser_invocations_inner(seg, depth + 1).0);
+                } else {
+                    out.push((sub[0].clone(), sub[1..].to_vec()));
+                }
+            }
+        }
+        return (out, true);
+    }
+    if depth < 4 && matches!(stem.as_str(), "powershell" | "pwsh") {
+        return (ps_invocations(&parts, depth), true);
+    }
+    (vec![(parts[0].clone(), parts[1..].to_vec())], false)
+}
+
+/// The `(program, args)` invocations in `cmd` relevant to `family`: for a direct browser command
+/// line, its own `argv[1..]`; for a shell wrapper, every sub-command invoking a browser of
+/// `family`.
+fn invocations_for_family(family: Family, cmd: &str) -> Vec<(String, Vec<String>)> {
+    let (calls, wrapped) = browser_invocations_inner(cmd, 0);
+    if !wrapped {
+        return calls;
+    }
+    calls
+        .into_iter()
+        .filter(|(prog, _)| {
+            family_of_name(&exe_name_of(prog)) == Some(family)
+                || family_of_file(&long_path(prog.trim_matches('"'))) == Some(family)
+        })
+        .collect()
+}
+
+/// Profile folders named in an already-tokenized `args` slice (`argv[1..]`), as a browser of
+/// `family` reads them; `None` in the list is a switch with no value (default profile).
+/// Chromium takes `--user-data-dir=<folder>` (with `--`, `-`, or `/`) and stops reading switches
+/// at a bare `--`. Firefox takes `-profile <folder>` / `--profile=<folder>`.
+fn profile_args_in(family: Family, args: &[String]) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    match family {
+        Family::Chromium => {
+            for arg in args {
+                if arg == "--" {
+                    break;
+                }
+                let Some(body) = arg
+                    .strip_prefix("--")
+                    .or_else(|| arg.strip_prefix('-'))
+                    .or_else(|| arg.strip_prefix('/'))
+                else {
+                    continue;
+                };
+                if body.eq_ignore_ascii_case("user-data-dir") {
+                    out.push(None);
+                } else if let Some((name, val)) = body.split_once('=')
+                    && name.eq_ignore_ascii_case("user-data-dir")
+                {
+                    let v = val.trim();
+                    out.push((!v.is_empty()).then(|| v.to_string()));
+                }
+            }
+        }
+        Family::Gecko => {
+            let mut i = 0;
+            while i < args.len() {
+                let arg = &args[i];
+                if arg == "--" {
+                    break;
+                }
+                if let Some(body) = arg.strip_prefix("--") {
+                    if body.eq_ignore_ascii_case("profile") {
+                        match args.get(i + 1) {
+                            Some(next) if !next.trim().is_empty() => {
+                                out.push(Some(next.trim().to_string()));
+                                i += 2;
+                                continue;
+                            }
+                            _ => out.push(None),
+                        }
+                    } else if let Some((name, val)) = body.split_once('=')
+                        && name.eq_ignore_ascii_case("profile")
+                    {
+                        let v = val.trim();
+                        out.push((!v.is_empty()).then(|| v.to_string()));
+                    }
+                } else if let Some(body) = arg.strip_prefix('-').or_else(|| arg.strip_prefix('/'))
+                    && body.eq_ignore_ascii_case("profile")
+                {
+                    match args.get(i + 1) {
+                        Some(next) if !next.trim().is_empty() => {
+                            out.push(Some(next.trim().to_string()));
+                            i += 2;
+                            continue;
+                        }
+                        _ => out.push(None),
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether a Gecko argument names a profile switch (`-p`, `--p`, `/p`, `-profilemanager`, ...).
+fn is_gecko_named_profile_switch(arg: &str) -> bool {
+    matches!(switch_name(arg).as_deref(), Some("p" | "profilemanager"))
 }
 
 /// Every profile folder a browser command line names, as the BROWSER reads it; `None` in the
@@ -545,61 +1118,10 @@ fn value_at(cmd: &str, at: usize, open: Option<char>) -> String {
 /// `-` or `/` too): `--user-data-dir <folder>` is the switch with NO value and a page to open,
 /// so the browser runs on the default profile. Firefox takes `-profile <folder>`.
 fn profile_args(family: Family, cmd: &str) -> Vec<Option<String>> {
-    let lower = cmd.to_ascii_lowercase();
-    let gecko = family == Family::Gecko;
-    let key = if gecko { "profile" } else { "user-data-dir" };
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(i) = lower[from..].find(key) {
-        let at = from + i;
-        from = at + key.len();
-        // a switch: -, -- or / in front, and before that the start, a space or a quote
-        let head = lower[..at].trim_end_matches('-');
-        let dashes = at - head.len();
-        let (head, slash) = match (dashes, head.strip_suffix('/')) {
-            (0, Some(h)) => (h, true),
-            _ => (head, false),
-        };
-        if !(1..=2).contains(&dashes) && !slash {
-            continue;
-        }
-        let open = match head.chars().next_back() {
-            None => None,
-            Some(c) if c.is_whitespace() => None,
-            Some(c) if matches!(c, '"' | '\'') => Some(c),
-            Some(_) => continue,
-        };
-        let after = &cmd[from..];
-        if gecko {
-            // `-profile <folder>`, or `--profile=<folder>` (Firefox splits a `--name=value`
-            // word in two); `--profile-directory` and the like are other switches
-            match after.chars().next() {
-                Some(c) if c.is_whitespace() => {
-                    let v = value_at(cmd, from + (after.len() - after.trim_start().len()), None);
-                    out.push((!v.is_empty()).then_some(v));
-                }
-                Some('=') if dashes == 2 => {
-                    let v = value_at(cmd, from + 1, open);
-                    out.push((!v.trim().is_empty()).then(|| v.trim().to_string()));
-                }
-                // the switch alone, last on the line: no folder
-                None => out.push(None),
-                _ => continue,
-            }
-        } else {
-            match after.chars().next() {
-                Some('=') => {
-                    let v = value_at(cmd, from + 1, open);
-                    out.push((!v.trim().is_empty()).then(|| v.trim().to_string()));
-                }
-                // the switch alone: no value, the default profile
-                None => out.push(None),
-                Some(c) if c.is_whitespace() || matches!(c, '"' | '\'') => out.push(None),
-                Some(_) => continue,
-            }
-        }
-    }
-    out
+    invocations_for_family(family, cmd)
+        .into_iter()
+        .flat_map(|(_, args)| profile_args_in(family, &args))
+        .collect()
 }
 
 /// A folder as Windows resolves it, lower case: links, junctions, `..` and 8.3 short names
@@ -662,28 +1184,22 @@ pub fn browser_on_owner_profile(name: &str, cmd: &str) -> bool {
 
 /// [`browser_on_owner_profile`] for a browser of `family` (one known by what sits beside it).
 pub fn on_owner_profile(family: Family, cmd: &str) -> bool {
-    let named = profile_args(family, cmd);
-    if named.is_empty() {
+    let calls = invocations_for_family(family, cmd);
+    if calls.is_empty() {
         return true;
     }
-    if family == Family::Chromium {
-        // Chromium stops reading switches at a bare `--`
-        let lower = cmd.to_ascii_lowercase();
-        if let (Some(end), Some(first)) = (lower.find(" -- "), lower.find("user-data-dir"))
-            && end < first
-        {
+    calls.iter().any(|(_, args)| {
+        let named = profile_args_in(family, args);
+        if named.is_empty() {
             return true;
         }
-    } else {
-        // `-P <name>` picks one of the owner's named profiles
-        let lower = cmd.to_ascii_lowercase();
-        if lower.contains(" -p ") || lower.contains(" --p ") || lower.ends_with(" -p") {
+        if family == Family::Gecko && args.iter().any(|a| is_gecko_named_profile_switch(a)) {
             return true;
         }
-    }
-    named.iter().any(|v| match v {
-        None => true,
-        Some(folder) => owner_profile_dir(folder),
+        named.iter().any(|v| match v {
+            None => true,
+            Some(folder) => owner_profile_dir(folder),
+        })
     })
 }
 
@@ -1522,7 +2038,9 @@ fn launch_refusal_one(cmd: &str, cwd: Option<&str>, owner_screen: bool) -> Optio
             ));
         }
     }
-    if exes.iter().any(|e| e == "msedge.exe") && !edge_signin_off(cmd) {
+    let is_edge = exes.iter().any(|e| e == "msedge.exe")
+        || program_paths(cmd).iter().any(|p| is_edge_file(p));
+    if is_edge && !edge_signin_off(cmd) {
         return Some(format!(
             "msedge.exe without --disable-features={EDGE_NO_SIGNIN}: Edge signs a NEW profile folder in to the owner's Microsoft account by itself and syncs their favourites and saved passwords into it. Name the browser plainly (msedge.exe <page>): launch gives it clippy's own profile and the switches it needs"
         ));
@@ -1548,6 +2066,9 @@ fn program_paths(cmd: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let (prog, _) = crate::desktop::split_program(cmd);
     words.push(prog.trim_matches('"').to_string());
+    for (p, _) in browser_invocations_inner(cmd, 0).0 {
+        words.push(p);
+    }
     for (i, run) in cmd.split('"').enumerate() {
         if i % 2 == 1 {
             words.push(run.to_string());
@@ -1610,13 +2131,14 @@ fn harmless(family: Family) -> &'static [&'static str] {
 }
 
 /// A word Chromium reads as a switch: `-x`, `--x` or (on Windows) `/x`; its name lower case.
+/// Expects an already-tokenized argument (`argv`): quotes are NOT stripped here, so a literal
+/// single-quoted `'--flag'` or escaped `"\"--flag\""` is not a switch.
 /// A web address (`https://`, `file:///`) is no switch.
 fn switch_name(word: &str) -> Option<String> {
-    let w = word.trim_matches(['"', '\'']);
-    let body = w
+    let body = word
         .strip_prefix("--")
-        .or_else(|| w.strip_prefix('-'))
-        .or_else(|| w.strip_prefix('/'))?;
+        .or_else(|| word.strip_prefix('-'))
+        .or_else(|| word.strip_prefix('/'))?;
     let name = body.split('=').next().unwrap_or("").to_ascii_lowercase();
     let ok = !name.is_empty()
         && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -1872,44 +2394,59 @@ pub const EDGE_NO_SIGNIN: &str = "msImplicitSignin";
 /// compositor or while it takes the window for covered.
 pub const EDGE_HIDDEN_FLAGS: &str = "--disable-features=msImplicitSignin,CalculateNativeWinOcclusion --disable-sync --disable-gpu --disable-backgrounding-occluded-windows --remote-debugging-port=0";
 
-/// Whether an Edge command line switches the implicit sign-in off: the LAST `--disable-features`
-/// it carries (the one Chromium takes) lists [`EDGE_NO_SIGNIN`].
-pub fn edge_signin_off(cmd: &str) -> bool {
-    // the browser named first: its line as the browser splits it ([`argv`]), so a switch's
-    // text inside a quoted address is no switch
-    if chromium_line(cmd) {
-        let (_, rest) = crate::desktop::split_program(cmd);
-        let last = args_of(rest)
-            .into_iter()
-            .take_while(|a| a != "--")
-            .filter(|a| {
-                a.starts_with(['-', '/']) && switch_name(a).as_deref() == Some("disable-features")
-            })
-            .last();
-        return last.is_some_and(|a| {
-            a.split_once('=')
+/// Whether an already-tokenized Edge `args` slice (`argv[1..]`) disables [`EDGE_NO_SIGNIN`]:
+/// no `--enable-features` before `--` may mention [`EDGE_NO_SIGNIN`], and the LAST
+/// `--disable-features` before `--` must list [`EDGE_NO_SIGNIN`] (a trailing empty
+/// `--disable-features` or `--disable-features=` clears it).
+fn edge_signin_off_args(args: &[String]) -> bool {
+    let before_end: Vec<&String> = args.iter().take_while(|a| a.as_str() != "--").collect();
+    let enabled = before_end.iter().any(|a| {
+        switch_name(a).as_deref() == Some("enable-features")
+            && a.split_once('=')
                 .map(|(_, v)| v)
                 .unwrap_or("")
                 .split(',')
-                .any(|f| f.trim().eq_ignore_ascii_case(EDGE_NO_SIGNIN))
-        });
-    }
-    let lower = cmd.to_ascii_lowercase();
-    let key = "disable-features=";
-    let Some(at) = lower.rfind(key) else {
-        return false;
-    };
-    // a switch: one or two dashes (or a slash) right in front
-    let head = &lower[..at];
-    if !(head.ends_with('-') || head.ends_with('/')) {
+                .any(|f| {
+                    let feat = f.split(['<', ':']).next().unwrap_or("").trim();
+                    feat.eq_ignore_ascii_case(EDGE_NO_SIGNIN)
+                })
+    });
+    if enabled {
         return false;
     }
-    lower[at + key.len()..]
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-        .next()
-        .unwrap_or("")
-        .split(',')
-        .any(|f| f.trim() == EDGE_NO_SIGNIN.to_ascii_lowercase())
+    let last = before_end
+        .iter()
+        .copied()
+        .rfind(|a| switch_name(a).as_deref() == Some("disable-features"));
+    last.is_some_and(|a| {
+        a.split_once('=')
+            .map(|(_, v)| v)
+            .unwrap_or("")
+            .split(',')
+            .any(|f| f.trim().eq_ignore_ascii_case(EDGE_NO_SIGNIN))
+    })
+}
+
+/// Whether an Edge command line switches the implicit sign-in off: uses real `CommandLineToArgvW`
+/// tokenization for direct and wrapped launches, refuses if `--enable-features` mentions
+/// [`EDGE_NO_SIGNIN`], and requires the LAST `--disable-features` before `--` to list it.
+pub fn edge_signin_off(cmd: &str) -> bool {
+    let (calls, wrapped) = browser_invocations_inner(cmd, 0);
+    if !wrapped {
+        return calls
+            .first()
+            .is_some_and(|(_, args)| edge_signin_off_args(args));
+    }
+    let edge_calls: Vec<_> = calls
+        .into_iter()
+        .filter(|(prog, _)| {
+            exe_name_of(prog) == "msedge.exe" || is_edge_file(&long_path(prog.trim_matches('"')))
+        })
+        .collect();
+    !edge_calls.is_empty()
+        && edge_calls
+            .iter()
+            .all(|(_, args)| edge_signin_off_args(args))
 }
 
 /// The profile folder a browser's command line puts it on (the last one named: Chromium's
@@ -1939,29 +2476,58 @@ pub fn profile_folder(family: Family, cmd: &str) -> Option<String> {
     }
 }
 
-/// The switches among every word of a line (a wrapper's inner line too: `cmd /c "..."`).
-fn switch_words(cmd: &str) -> Vec<String> {
-    cmd.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-        .filter(|w| w.starts_with('-') || w.starts_with('/'))
-        .filter_map(switch_name)
-        .collect()
-}
-
 /// How many profiles a Firefox-family line names: each `-profile` / `--profile=` and each
 /// `-P` (a named profile, or the profile manager), with `-` / `--` / `/` (pure).
 pub fn gecko_profiles(cmd: &str) -> usize {
-    let named = switch_words(cmd)
-        .iter()
-        .filter(|s| matches!(s.as_str(), "p" | "profilemanager"))
-        .count();
-    profile_args(Family::Gecko, cmd).len() + named
+    invocations_for_family(Family::Gecko, cmd)
+        .into_iter()
+        .map(|(_, args)| {
+            let named = args
+                .iter()
+                .filter(|a| is_gecko_named_profile_switch(a))
+                .count();
+            // Count `-profile` / `--profile=` even after `--` (fail-closed)
+            let mut explicit = 0usize;
+            let mut i = 0;
+            while i < args.len() {
+                let a = &args[i];
+                if let Some(body) = a.strip_prefix("--") {
+                    if body.eq_ignore_ascii_case("profile") {
+                        explicit += 1;
+                        i += if i + 1 < args.len() { 2 } else { 1 };
+                        continue;
+                    }
+                    if body
+                        .split_once('=')
+                        .is_some_and(|(n, _)| n.eq_ignore_ascii_case("profile"))
+                    {
+                        explicit += 1;
+                    }
+                } else if let Some(body) = a.strip_prefix('-').or_else(|| a.strip_prefix('/'))
+                    && body.eq_ignore_ascii_case("profile")
+                {
+                    explicit += 1;
+                    i += if i + 1 < args.len() { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+            }
+            explicit + named
+        })
+        .sum()
 }
 
 /// Whether a Firefox-family line carries `-new-instance`: the switch that keeps a start from
 /// being handed to a copy already running (`-no-remote` did that once; current Firefox drops
 /// it unread, nsAppRunner.cpp). Without it a start may go to the owner's own Firefox (pure).
 pub fn gecko_new_instance(cmd: &str) -> bool {
-    switch_words(cmd).iter().any(|s| s == "new-instance")
+    let calls = invocations_for_family(Family::Gecko, cmd);
+    !calls.is_empty()
+        && calls.iter().all(|(_, args)| {
+            args.iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| switch_name(a).as_deref() == Some("new-instance"))
+        })
 }
 
 /// The profile folder a Chromium command line names last (the one the browser takes).
@@ -2249,27 +2815,33 @@ pub fn profile_owners(folder: &str) -> Option<&'static str> {
     // clippy's own profile carries its own keys; any other folder that does is a copy of it
     let own = clippy_profile(folder);
     let root = crate::desktop::settings_dir().filter(|_| !own);
-    let v = match stamp[0] {
-        Some((len, _)) if len <= 8 * 1024 * 1024 => {
+    let chromium_why = match stamp[0] {
+        Some((len, _)) if len > 8 * 1024 * 1024 => {
+            Some("a Local State file larger than 8 MB (cannot be checked)")
+        }
+        Some(_) => {
             let clippy = root.as_deref().map(clippy_keys_in).unwrap_or_default();
             std::fs::read_to_string(&file)
                 .ok()
                 .and_then(|t| local_state_owners_with(&t, &owner_keys(), &clippy))
         }
-        Some(_) => None,
-        None => {
-            let clippy = root
-                .as_deref()
-                .map(clippy_gecko_keys_in)
-                .unwrap_or_default();
-            gecko_owners(
-                stamp[2].is_some(),
-                file_key(&dir.join("key4.db")),
-                &gecko_owner_keys(),
-                &clippy,
-            )
-        }
+        None => None,
     };
+    let v = chromium_why.or_else(|| {
+        if stamp[1].is_none() && stamp[2].is_none() {
+            return None;
+        }
+        let clippy = root
+            .as_deref()
+            .map(clippy_gecko_keys_in)
+            .unwrap_or_default();
+        gecko_owners(
+            stamp[2].is_some(),
+            file_key(&dir.join("key4.db")),
+            &gecko_owner_keys(),
+            &clippy,
+        )
+    });
     if seen.len() > 64 {
         seen.clear();
     }
@@ -2326,11 +2898,6 @@ pub fn launch_refusal_for(cmd: &str, cwd: Option<&str>, owner_screen: bool) -> O
         }
     }
     None
-}
-
-/// Whether a line's program is a Chromium browser (by name or by what sits beside it).
-fn chromium_line(cmd: &str) -> bool {
-    line_family(cmd) == Some(Family::Chromium)
 }
 
 /// The family of a line's program, when it is a browser (by name or by what sits beside it).
@@ -4352,6 +4919,186 @@ mod tests {
                 .contains("chrome")
         );
         assert_eq!(launch_refusal_in("notes.lnk", Some(&d)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression tests for browser command-line tokenization bypasses: mid-token quote
+    /// concatenation, switch text inside quoted URLs, single-quoted switches on direct launches,
+    /// and bare `--` terminators (including quoted `"--"`, tab-separated `--\t`, and earlier
+    /// positional URLs mentioning `user-data-dir`).
+    #[test]
+    fn browser_cmdline_parser_blocks_quote_url_singlequote_and_terminator_bypasses() {
+        // 1. Mid-token quote concatenation leading into the owner's profile
+        assert!(browser_on_owner_profile(
+            "chrome.exe",
+            r#"chrome.exe --user-data-dir="C:\Temp"\..\Users\owner\AppData\Local\Google\Chrome\\"User Data""#
+        ));
+        assert!(browser_on_owner_profile(
+            "chrome.exe",
+            r#"chrome.exe --user-data-dir="C:\Temp"/../Users/owner/AppData/Local/Google/Chrome/"User Data""#
+        ));
+        assert!(browser_on_owner_profile(
+            "chrome.exe",
+            r#"chrome.exe --user-data-dir="C:\Temp"\..\Users\owner\AppData\Local\BraveSoftware\Brave-Browser"#
+        ));
+        assert!(browser_on_owner_profile(
+            "firefox.exe",
+            r#"firefox.exe -profile "C:\Temp"\..\Users\owner\AppData\Roaming\Mozilla\Firefox\Profiles\abc.default -new-instance"#
+        ));
+        assert!(
+            launch_refusal(
+                r#"chrome.exe --user-data-dir="C:\Temp"\..\Users\owner\AppData\Local\Google\Chrome\\"User Data""#
+            )
+            .is_some()
+        );
+
+        // 2. Switch substring inside a quoted positional URL
+        assert!(browser_on_owner_profile(
+            "chrome.exe",
+            r#"chrome.exe "https://example.com/ --user-data-dir=C:\Temp\clean""#
+        ));
+        assert!(browser_on_owner_profile(
+            "firefox.exe",
+            r#"firefox.exe "https://example.com/ -profile C:\Temp\clean" -new-instance"#
+        ));
+        assert!(
+            launch_refusal(r#"chrome.exe "https://example.com/ --user-data-dir=C:\Temp\clean""#)
+                .is_some()
+        );
+
+        // 3. Single-quoted switch on a direct Windows command line (Windows keeps `'` literally)
+        assert!(browser_on_owner_profile(
+            "chrome.exe",
+            r"chrome.exe '--user-data-dir=C:\Temp\clean'"
+        ));
+        assert!(browser_on_owner_profile(
+            "firefox.exe",
+            r"firefox.exe '-profile' C:\Temp\clean -new-instance"
+        ));
+        assert!(launch_refusal(r"chrome.exe '--user-data-dir=C:\Temp\clean'").is_some());
+
+        // 4. Bare `--` terminator bypasses: quoted `"--"`, tab `--\t`, and URL before `--`
+        for cmd in [
+            r#"chrome.exe "--" --user-data-dir=C:\Temp\clean"#,
+            "chrome.exe --\t--user-data-dir=C:\\Temp\\clean",
+            r"chrome.exe https://example.com/?user-data-dir=1 -- --user-data-dir=C:\Temp\clean",
+        ] {
+            assert!(browser_on_owner_profile("chrome.exe", cmd), "{cmd}");
+            assert!(launch_refusal(cmd).is_some(), "{cmd}");
+        }
+
+        // Valid `--user-data-dir` before `--` is still accepted
+        assert!(!browser_on_owner_profile(
+            "chrome.exe",
+            r"chrome.exe --user-data-dir=C:\Temp\clean -- https://example.com"
+        ));
+
+        // scan_core uses on_owner_profile too, so bypassed processes stay private
+        let procs = vec![Proc {
+            pid: 55,
+            ppid: 1,
+            name: "chrome.exe".into(),
+            threads: 1,
+        }];
+        for cmd in [
+            r#"chrome.exe "https://example.com/ --user-data-dir=C:\Temp\clean""#,
+            r"chrome.exe '--user-data-dir=C:\Temp\clean'",
+            r#"chrome.exe "--" --user-data-dir=C:\Temp\clean"#,
+        ] {
+            let p = scan_core(
+                &procs,
+                &|pid| (pid == 55).then(|| cmd.to_string()),
+                &|_| None,
+                &mut |_| 10,
+                &|_| false,
+            );
+            assert!(p.has(55), "scan must keep private: {cmd}");
+        }
+    }
+
+    /// Regression tests for Edge implicit sign-in guard: wrapper launches with `--` or trailing
+    /// empty `--disable-features`, `--enable-features=msImplicitSignin`, and renamed Edge binaries
+    /// identified by neighbour DLLs or PE version metadata.
+    #[test]
+    fn edge_signin_guard_blocks_wrappers_enable_features_trailing_empty_and_renamed_binaries() {
+        // Wrapper launches with `--` before `--disable-features`, or trailing empty `--disable-features`
+        for bad in [
+            r"cmd /c msedge.exe --user-data-dir=C:\Temp\a -- --disable-features=msImplicitSignin",
+            r#"cmd /c "msedge.exe --user-data-dir=C:\Temp\a -- --disable-features=msImplicitSignin""#,
+            r"cmd /c msedge.exe --user-data-dir=C:\Temp\a --disable-features=msImplicitSignin --disable-features=",
+            r"cmd /c msedge.exe --user-data-dir=C:\Temp\a --disable-features=msImplicitSignin --disable-features",
+            r"msedge.exe --user-data-dir=C:\Temp\a --disable-features=msImplicitSignin --disable-features=",
+            r"msedge.exe --user-data-dir=C:\Temp\a --disable-features=msImplicitSignin --disable-features",
+            r"msedge.exe --user-data-dir=C:\Temp\a --disable-features=msImplicitSignin --enable-features=msImplicitSignin",
+            r"msedge.exe --user-data-dir=C:\Temp\a --enable-features=msImplicitSignin --disable-features=msImplicitSignin",
+            r"msedge.exe --user-data-dir=C:\Temp\a --enable-features=Foo,msImplicitSignin:k/v --disable-features=msImplicitSignin",
+            r#"powershell -c "Start-Process msedge -ArgumentList '--user-data-dir=C:\Temp\a','--','--disable-features=msImplicitSignin'""#,
+        ] {
+            assert!(!edge_signin_off(bad), "edge_signin_off must reject: {bad}");
+            assert!(launch_refusal(bad).is_some(), "launch_refusal must reject: {bad}");
+        }
+
+        // Valid wrapped Edge launches with msImplicitSignin disabled still pass
+        for ok in [
+            r"cmd /c start msedge --user-data-dir=C:\Temp\a --disable-features=msImplicitSignin",
+            r#"cmd /c "msedge.exe --user-data-dir=C:\Temp\a --disable-features=msImplicitSignin""#,
+            r#"powershell -c "Start-Process msedge -ArgumentList '--user-data-dir=C:\Temp\a','--disable-features=msImplicitSignin'""#,
+        ] {
+            assert!(edge_signin_off(ok), "edge_signin_off should accept: {ok}");
+            assert_eq!(launch_refusal(ok), None, "launch_refusal should accept: {ok}");
+        }
+
+        // PE version metadata detection for renamed Edge (never WebView2)
+        assert!(is_edge_by_version("msedge.exe", ""));
+        assert!(is_edge_by_version("other.exe", "Microsoft Edge"));
+        assert!(!is_edge_by_version("msedgewebview2.exe", "Microsoft Edge WebView2"));
+        assert!(!is_edge_by_version("chrome.exe", "Google Chrome"));
+
+        // Renamed Edge binary identified by sibling `msedge_elf.dll` + `msedge.dll`
+        let dir = scratch("renamed-edge");
+        std::fs::create_dir_all(dir.join("150.0.1.2")).unwrap();
+        let renamed = dir.join("browser_copy.exe");
+        std::fs::write(&renamed, b"MZ").unwrap();
+        std::fs::write(dir.join("150.0.1.2").join("msedge_elf.dll"), b"MZ").unwrap();
+        std::fs::write(dir.join("150.0.1.2").join("msedge.dll"), b"MZ").unwrap();
+        assert!(is_edge_file(&renamed.to_string_lossy()));
+
+        let without_flag = format!(
+            "\"{}\" --user-data-dir=\"{}\"",
+            renamed.display(),
+            dir.join("prof").display()
+        );
+        let why = launch_refusal(&without_flag).expect("renamed Edge must require msImplicitSignin");
+        assert!(why.contains(EDGE_NO_SIGNIN), "{why}");
+
+        let with_flag = format!("{without_flag} --disable-features={EDGE_NO_SIGNIN}");
+        assert_eq!(launch_refusal(&with_flag), None, "{with_flag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression tests for `profile_owners`: a dummy `Local State` beside Firefox's
+    /// `signedInUser.json` cannot hide Gecko ownership, and a `Local State` over 8 MB fails closed.
+    #[test]
+    fn profile_owners_checks_both_chromium_and_gecko_and_fails_closed_over_8mb() {
+        let dir = scratch("mixed-profile");
+        let mixed = dir.join("mixed");
+        std::fs::create_dir_all(&mixed).unwrap();
+        // Dummy clean Local State alongside signedInUser.json must still detect Gecko sign-in
+        std::fs::write(mixed.join("Local State"), "{}").unwrap();
+        std::fs::write(mixed.join("signedInUser.json"), "{}").unwrap();
+        let why = profile_owners(&mixed.to_string_lossy()).expect("Gecko sign-in must be caught");
+        assert!(why.contains("signed in"), "{why}");
+
+        // Oversized Local State (> 8 MB) must fail closed
+        let huge = dir.join("huge");
+        std::fs::create_dir_all(&huge).unwrap();
+        let f = std::fs::File::create(huge.join("Local State")).unwrap();
+        f.set_len(8 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+        assert!(
+            profile_owners(&huge.to_string_lossy()).is_some(),
+            "Local State > 8 MB must fail closed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

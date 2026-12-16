@@ -280,6 +280,20 @@ pub fn act(ctx: &mut Ctx, a: &Value) -> R {
         // the element was checked above: the click at its middle is not asked about again
         return input_checked(ctx, &args, true);
     }
+    if action == "focus"
+        && !crate::desktop::on_hidden()
+        && !crate::desktop::ghost()
+        && lent_window(HWND(hwnd as *mut _))
+    {
+        let top = win::root_of(HWND(hwnd as *mut _));
+        focus_for_real_keys(top, None)?;
+        let u = ctx.uia()?;
+        let root = u.window(top)?;
+        if !u.take_focus_quietly(&el, &root) {
+            return Err(NO_FOCUS.into());
+        }
+        return Ok(Res::text("focused"));
+    }
     let reads = matches!(action.as_str(), "read" | "get_text" | "text");
     let stir = if reads {
         Stir(Default::default())
@@ -436,6 +450,15 @@ fn keys_refusal(ctx: &mut Ctx, top: HWND, list: &[String]) -> Option<&'static st
     }
     if !list.is_empty() && typing_reaches_devtools(ctx, top) {
         return Some(crate::gate::DEVTOOLS);
+    }
+    let address_bar = |h: HWND| {
+        in_browser(h)
+            && list
+                .iter()
+                .any(|k| crate::gate::focuses_address_bar_key(k))
+    };
+    if keys_reach(top, &address_bar) {
+        return Some(ADDRESS_BAR);
     }
     if list.iter().any(|k| crate::gate::pastes_key(k))
         && keys_reach(top, &in_browser)
@@ -735,11 +758,47 @@ fn act_keys(
             hwnd_hex(h.0 as isize)
         )));
     }
-    if !win::focus(top) {
-        return Err("couldn't bring its window to the front".into());
+    let lent = focus_for_real_keys(top, None)?;
+    if lent {
+        let u = ctx.uia()?;
+        let root = u.window(top)?;
+        if !u.take_focus_quietly(el, &root) {
+            return Err(NO_FOCUS.into());
+        }
+    } else {
+        ctx.uia()?.act(el, "focus", a)?;
     }
-    ctx.uia()?.act(el, "focus", a)?;
     input(ctx, &args)
+}
+
+/// Decide whether real-desktop keyboard input on `top` may call `win::focus`: a lent browser is
+/// never brought forward (`Err(THEIRS)` when not already in front, `Ok(false)` when already in
+/// front); non-lent windows return `Ok(true)`.
+fn real_keys_focus_plan(lent: bool, already_front: bool) -> Result<bool, &'static str> {
+    if lent {
+        if !already_front {
+            return Err(crate::grant::THEIRS);
+        }
+        Ok(false)
+    } else {
+        Ok(true)
+    }
+}
+
+/// Ensure `top` may take real-desktop keys without ever bringing a lent browser forward. Returns
+/// `Ok(true)` when `top` is a lent browser (already in front, so callers must also avoid
+/// `SetFocus`), `Ok(false)` otherwise.
+fn focus_for_real_keys(top: HWND, label: Option<&str>) -> Result<bool, String> {
+    let lent = lent_window(top);
+    let front = win::root_of(HWND(win::foreground() as *mut _)) == top;
+    let should_focus = real_keys_focus_plan(lent, front).map_err(str::to_string)?;
+    if should_focus && !win::focus(top) {
+        return Err(match label {
+            Some(l) => format!("couldn't bring {l} to the front"),
+            None => "couldn't bring its window to the front".into(),
+        });
+    }
+    Ok(lent)
 }
 
 /// An element's own window (a classic control has one), None for one drawn inside another's.
@@ -817,8 +876,18 @@ fn web_or_store(top: HWND) -> bool {
 /// What clippy says of a browser's address bar it is asked to type into.
 pub(crate) const ADDRESS_BAR: &str = "that is the browser's address bar: clippy doesn't type into it (an address typed there - javascript: among them - runs in the page, signed in). Go to a page with web action=open url=<address>, which checks the address first";
 
-/// Whether an element is a browser's address bar: Chromium's omnibox (its class is the same
-/// in every language) or Firefox's URL bar.
+/// Pure classifier for [`is_address_bar`]: Chromium's omnibox and its suggestion popup views
+/// (`OmniboxViewViews`, `OmniboxResultView`, `OmniboxPopupViewViews`, etc.), or Firefox's URL bar
+/// and its result rows.
+pub(crate) fn is_address_bar_id(class: &str, aid: &str) -> bool {
+    class == "LocationBarView"
+        || class.starts_with("Omnibox")
+        || matches!(aid, "urlbar-input" | "urlbar" | "urlbar-results")
+        || aid.starts_with("urlbarView-")
+}
+
+/// Whether an element is a browser's address bar or omnibox popup item: Chromium's omnibox views
+/// (their class names are language-independent) or Firefox's URL bar.
 pub(crate) fn is_address_bar(el: &IUIAutomationElement) -> bool {
     // SAFETY: two current property reads of a live element.
     let (class, aid) = unsafe {
@@ -831,7 +900,7 @@ pub(crate) fn is_address_bar(el: &IUIAutomationElement) -> bool {
                 .unwrap_or_default(),
         )
     };
-    class == "OmniboxViewViews" || matches!(aid.as_str(), "urlbar-input" | "urlbar")
+    is_address_bar_id(&class, &aid)
 }
 
 /// The page's address in a browser window: the value of its page's Document, which the
@@ -1512,31 +1581,31 @@ fn spend_check_key(
     Ok(Some(n))
 }
 
-/// Keys that move the focus: after one, the next Enter / Space waits for the focus to move.
+/// Keys that move the focus: after one, the next Enter / Space waits for the focus to move
+/// (checks every key in the combo so e.g. `tab+capslock` is caught).
 fn moves_focus(combo: &str) -> bool {
-    let k = combo
-        .rsplit('+')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        k.as_str(),
-        "tab"
-            | "up"
-            | "down"
-            | "left"
-            | "right"
-            | "home"
-            | "end"
-            | "pageup"
-            | "pagedown"
-            | "pgup"
-            | "pgdn"
-            | "f6"
-            | "escape"
-            | "esc"
-    )
+    combo
+        .split('+')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .any(|k| {
+            matches!(
+                k.as_str(),
+                "tab"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+                    | "home"
+                    | "end"
+                    | "pageup"
+                    | "pagedown"
+                    | "pgup"
+                    | "pgdn"
+                    | "f6"
+                    | "escape"
+                    | "esc"
+            )
+        })
 }
 
 /// The focus after a key that moves it: read until it is no longer on `before` (up to 400 ms:
@@ -1595,32 +1664,45 @@ fn keys_checked(
                 ));
             }
         }
+        let mut settled_focus: Option<uia::Node> = None;
+        if i > 0 && fixed.is_none() && browser_window(top) {
+            if moved {
+                let now = focus_after_move(ctx, top, last.as_ref())?;
+                if now.as_ref().is_some_and(|n| is_address_bar(&n.el)) {
+                    return Err(ADDRESS_BAR.into());
+                }
+                settled_focus = now;
+            } else {
+                refuse_address_bar(ctx, top)?;
+            }
+        }
         // Alt+letter presses the control whose access key it is, wherever the focus is
-        if let Some(letter) = crate::gate::access_key_letter(k)
-            && web_or_store(top)
-        {
+        let access_letters = crate::gate::access_key_letters(k);
+        if !access_letters.is_empty() && web_or_store(top) {
             let u = ctx.uia()?;
             let w = u.window(top)?;
             let controls = u.access_keys(&w);
-            if let Some(b) = crate::gate::access_key_spends(letter, &controls) {
-                let url = address_of(ctx, top);
-                crate::gate::owner_yes(&b, &win::text_of(top), site(top, &url).as_deref())?;
-            } else if browser_window(top)
-                && controls.iter().any(|(n, _)| crate::gate::publish_word(n))
-            {
-                let url = address_of(ctx, top);
-                let host = crate::gate::host_of(&url);
-                if let Some(b) =
-                    crate::gate::access_key_publishes(letter, &controls, host.as_deref(), true)
+            for letter in access_letters {
+                if let Some(b) = crate::gate::access_key_spends(letter, &controls) {
+                    let url = address_of(ctx, top);
+                    crate::gate::owner_yes(&b, &win::text_of(top), site(top, &url).as_deref())?;
+                } else if browser_window(top)
+                    && controls.iter().any(|(n, _)| crate::gate::publish_word(n))
                 {
-                    let (out, mail) = outgoing_near(ctx, top, None);
-                    crate::gate::owner_posts(
-                        &crate::gate::as_shown(&b),
-                        &win::text_of(top),
-                        host.as_deref(),
-                        &out,
-                        &mail,
-                    )?;
+                    let url = address_of(ctx, top);
+                    let host = crate::gate::host_of(&url);
+                    if let Some(b) =
+                        crate::gate::access_key_publishes(letter, &controls, host.as_deref(), true)
+                    {
+                        let (out, mail) = outgoing_near(ctx, top, None);
+                        crate::gate::owner_posts(
+                            &crate::gate::as_shown(&b),
+                            &win::text_of(top),
+                            host.as_deref(),
+                            &out,
+                            &mail,
+                        )?;
+                    }
                 }
             }
         }
@@ -1634,6 +1716,8 @@ fn keys_checked(
             };
             let focus = if let Some(f) = fixed {
                 Some(f.clone())
+            } else if settled_focus.is_some() {
+                settled_focus
             } else if i == 0 {
                 None
             } else if moved {
@@ -1644,7 +1728,7 @@ fn keys_checked(
             last = spend_check_key(ctx, top, key, focus)?;
         } else if moves_focus(k) && fixed.is_none() {
             // where the focus is before the key moves it: the next check waits for it to leave
-            last = focus_now(ctx, top, Duration::ZERO)?;
+            last = settled_focus.or(focus_now(ctx, top, Duration::ZERO)?);
         }
         press(k).map_err(|e| {
             if i > 0 {
@@ -1727,6 +1811,17 @@ fn type_checked(
     let mut after_tab = false;
     let mut piece = String::new();
     for c in text.chars() {
+        // After a tab moved focus, re-read focus before typing any further character so a tab into
+        // the browser's address bar / omnibox popup stops immediately.
+        if after_tab && fixed.is_none() {
+            let now = focus_after_move(ctx, top, focus.as_ref())?;
+            if browser_window(top) && now.as_ref().is_some_and(|n| is_address_bar(&n.el)) {
+                return Err(ADDRESS_BAR.into());
+            }
+            focus = now;
+            fresh = true;
+            after_tab = false;
+        }
         let press = match c {
             '\n' => Some(Press::Enter),
             ' ' if !fresh || focus.as_ref().is_none_or(|n| !text_box(n.ctype)) => {
@@ -1854,9 +1949,7 @@ fn input_checked(ctx: &mut Ctx, a: &Value, checked: bool) -> R {
         && let Some(wv) = window_arg(a)
     {
         let w = win::resolve(wv, &p)?;
-        if !win::focus(w.h()) {
-            return Err(format!("couldn't bring {} to the front", w.line()));
-        }
+        focus_for_real_keys(w.h(), Some(&w.line()))?;
     }
     let restore = arg_bool(a, "restore_pointer").unwrap_or(true);
     let here = win::cursor();
@@ -2236,5 +2329,44 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("in front:"), "{t}");
+    }
+
+    #[test]
+    fn moves_focus_address_bar_ids_and_lent_focus_plan_hold() {
+        // moves_focus catches focus-moving keys anywhere in a multi-key combo
+        for k in [
+            "tab",
+            "shift+tab",
+            "tab+capslock",
+            "capslock+tab",
+            "down+capslock",
+            "f6+capslock",
+            "esc+capslock",
+        ] {
+            assert!(moves_focus(k), "{k}");
+        }
+        for k in ["a", "ctrl+a", "enter", "capslock"] {
+            assert!(!moves_focus(k), "{k}");
+        }
+        // Omnibox popup results and Firefox URL bar views count as address bar
+        for (cls, aid) in [
+            ("OmniboxViewViews", ""),
+            ("OmniboxResultView", ""),
+            ("OmniboxPopupViewViews", ""),
+            ("LocationBarView", ""),
+            ("", "urlbar-input"),
+            ("", "urlbar"),
+            ("", "urlbar-results"),
+            ("", "urlbarView-row-0"),
+        ] {
+            assert!(is_address_bar_id(cls, aid), "{cls:?} {aid:?}");
+        }
+        assert!(!is_address_bar_id("Edit", "search"));
+        assert!(!is_address_bar_id("", ""));
+        // Lent browser must never be brought forward by win::focus
+        assert_eq!(real_keys_focus_plan(true, false), Err(crate::grant::THEIRS));
+        assert_eq!(real_keys_focus_plan(true, true), Ok(false));
+        assert_eq!(real_keys_focus_plan(false, false), Ok(true));
+        assert_eq!(real_keys_focus_plan(false, true), Ok(true));
     }
 }

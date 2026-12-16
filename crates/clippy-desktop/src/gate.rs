@@ -769,10 +769,11 @@ pub fn key_presses(combo: &str) -> bool {
     keys_of(combo).iter().any(|k| is_enter(k) || is_space(k))
 }
 
-/// The letter of an access-key combo: Alt or Alt+Shift with one letter or digit (a page's
-/// `accesskey`, a dialog's `&Pay` mnemonic presses its control with no focus on it). None for
-/// any other combo (Ctrl+Alt is AltGr, a character; Alt+F4, Alt+Tab press no control).
-pub fn access_key_letter(combo: &str) -> Option<char> {
+/// Every letter or digit in an access-key combo: Alt or Alt+Shift with one or more letters or
+/// digits (a page's `accesskey`, a dialog's `&Pay` mnemonic presses its control with no focus on
+/// it). Empty when Ctrl or Win is present (Ctrl+Alt is AltGr, a character). Preserves all
+/// non-modifier keys so appending another key (e.g. `alt+shift+k+capslock`) cannot bypass checks.
+pub fn access_key_letters(combo: &str) -> Vec<char> {
     let keys = keys_of(combo);
     let alt = |k: &str| matches!(k, "alt" | "menu" | "lalt" | "ralt" | "leftalt" | "rightalt");
     let shift = |k: &str| {
@@ -781,16 +782,42 @@ pub fn access_key_letter(combo: &str) -> Option<char> {
             "shift" | "lshift" | "rshift" | "leftshift" | "rightshift"
         )
     };
-    if !keys.iter().any(|k| alt(k)) {
-        return None;
+    let other_mod = |k: &str| {
+        matches!(
+            k,
+            "ctrl"
+                | "control"
+                | "lctrl"
+                | "rctrl"
+                | "leftctrl"
+                | "rightctrl"
+                | "win"
+                | "lwin"
+                | "rwin"
+                | "windows"
+                | "meta"
+                | "super"
+                | "cmd"
+        )
+    };
+    if !keys.iter().any(|k| alt(k)) || keys.iter().any(|k| other_mod(k)) {
+        return Vec::new();
     }
-    let mut rest = keys.iter().filter(|k| !alt(k) && !shift(k));
-    let one = rest.next()?;
-    let mut cs = one.chars();
-    match (cs.next(), cs.next(), rest.next()) {
-        (Some(c), None, None) if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
-        _ => None,
-    }
+    keys.iter()
+        .filter(|k| !alt(k) && !shift(k))
+        .filter_map(|k| {
+            let mut cs = k.chars();
+            match (cs.next(), cs.next()) {
+                (Some(c), None) if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The first letter of an access-key combo ([`access_key_letters`]).
+pub fn access_key_letter(combo: &str) -> Option<char> {
+    access_key_letters(combo).into_iter().next()
 }
 
 /// The control an access key `letter` may press that spends: of `controls` (each name, and its
@@ -1396,24 +1423,34 @@ pub fn browser_file_picker(
     class == "#32770" && !save_box && (browser(exe) || (exe.is_none() && browser(owner_exe)))
 }
 
-/// A key combo as one set of names: modifiers first in one order, then the key, lower case
-/// (`Ctrl+Shift+W`, `shift+control+w` alike) (pure).
-fn combo(k: &str) -> String {
+/// Every normalized modifier+key combination a combo presses: modifiers first in one order
+/// paired with EACH non-modifier key, lower case (`Ctrl+Shift+W`, `shift+control+w` alike).
+/// Preserving every non-modifier key ensures appending a benign key (`f12+capslock`,
+/// `ctrl+w+capslock`) never overwrites a gated key (pure).
+fn combos(k: &str) -> Vec<String> {
     let mut mods: Vec<&str> = Vec::new();
-    let mut key = String::new();
+    let mut keys: Vec<String> = Vec::new();
     for p in keys_of(k) {
         match p.as_str() {
             "ctrl" | "control" | "lctrl" | "rctrl" | "leftctrl" | "rightctrl" => mods.push("ctrl"),
             "alt" | "menu" | "lalt" | "ralt" | "leftalt" | "rightalt" => mods.push("alt"),
             "shift" | "lshift" | "rshift" | "leftshift" | "rightshift" => mods.push("shift"),
-            "win" | "lwin" | "rwin" | "meta" | "super" | "cmd" => mods.push("win"),
-            other => key = other.to_string(),
+            "win" | "lwin" | "rwin" | "windows" | "meta" | "super" | "cmd" => mods.push("win"),
+            other => keys.push(other.to_string()),
         }
     }
     mods.sort_unstable();
     mods.dedup();
-    mods.push(&key);
-    mods.join("+")
+    if keys.is_empty() {
+        return vec![mods.join("+")];
+    }
+    keys.into_iter()
+        .map(|key| {
+            let mut parts: Vec<&str> = mods.clone();
+            parts.push(&key);
+            parts.join("+")
+        })
+        .collect()
 }
 
 /// Whether a key combo hands the front to another window by Windows' own keys (pure): any
@@ -1448,20 +1485,21 @@ pub fn switch_before_end(list: &[String]) -> Option<&str> {
 /// Ctrl+Shift+X; Firefox's Ctrl+Shift+N reopens a closed window.
 pub fn closes_browser_key(k: &str, family: crate::private::Family) -> bool {
     use crate::private::Family;
-    let c = combo(k);
-    matches!(
-        c.as_str(),
-        "ctrl+w"
-            | "ctrl+shift+w"
-            | "ctrl+f4"
-            | "alt+f4"
-            | "ctrl+shift+t"
-            | "ctrl+q"
-            | "ctrl+shift+q"
-    ) || match family {
-        Family::Chromium => c == "ctrl+shift+x",
-        Family::Gecko => c == "ctrl+shift+n",
-    }
+    combos(k).iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "ctrl+w"
+                | "ctrl+shift+w"
+                | "ctrl+f4"
+                | "alt+f4"
+                | "ctrl+shift+t"
+                | "ctrl+q"
+                | "ctrl+shift+q"
+        ) || match family {
+            Family::Chromium => c == "ctrl+shift+x",
+            Family::Gecko => c == "ctrl+shift+n",
+        }
+    })
 }
 
 /// Whether a key opens the developer tools of a browser of `family`, or one of their panes
@@ -1469,30 +1507,40 @@ pub fn closes_browser_key(k: &str, family: crate::private::Family) -> bool {
 /// E (network), M (responsive design), Z (debugger), Ctrl+Alt+Shift+I (browser toolbox),
 /// Shift+F5, Shift+F7, Shift+F9 (performance, style editor, storage).
 pub fn opens_devtools_key(k: &str, family: crate::private::Family) -> bool {
-    let c = combo(k);
-    matches!(
-        c.as_str(),
-        "f12" | "ctrl+shift+i" | "ctrl+shift+j" | "ctrl+shift+c"
-    ) || (family == crate::private::Family::Gecko
-        && matches!(
+    combos(k).iter().any(|c| {
+        matches!(
             c.as_str(),
-            "ctrl+shift+k"
-                | "ctrl+shift+e"
-                | "ctrl+shift+m"
-                | "ctrl+shift+z"
-                | "alt+ctrl+shift+i"
-                | "shift+f5"
-                | "shift+f7"
-                | "shift+f9"
-        ))
+            "f12" | "ctrl+shift+i" | "ctrl+shift+j" | "ctrl+shift+c"
+        ) || (family == crate::private::Family::Gecko
+            && matches!(
+                c.as_str(),
+                "ctrl+shift+k"
+                    | "ctrl+shift+e"
+                    | "ctrl+shift+m"
+                    | "ctrl+shift+z"
+                    | "alt+ctrl+shift+i"
+                    | "shift+f5"
+                    | "shift+f7"
+                    | "shift+f9"
+            ))
+    })
+}
+
+/// Whether a key focuses a browser's address bar (pure): Ctrl+L, Alt+D, F6, Shift+F6.
+pub fn focuses_address_bar_key(k: &str) -> bool {
+    combos(k)
+        .iter()
+        .any(|c| matches!(c.as_str(), "ctrl+l" | "alt+d" | "f6" | "shift+f6"))
 }
 
 /// Whether a key pastes (pure).
 pub fn pastes_key(k: &str) -> bool {
-    matches!(
-        combo(k).as_str(),
-        "ctrl+v" | "shift+insert" | "ctrl+shift+v" | "shift+ins"
-    )
+    combos(k).iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "ctrl+v" | "shift+insert" | "ctrl+shift+v" | "shift+ins"
+        )
+    })
 }
 
 /// What clippy says of a browser's developer tools.
@@ -1581,12 +1629,19 @@ pub fn browser_page(url: &str) -> bool {
         return true;
     }
     // a browser maker's password manager on the web
-    let host = u
+    let authority = u
         .split_once("://")
         .map_or("", |(_, r)| r)
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    }
+    .trim_end_matches('.');
     matches!(host, "passwords.google.com" | "passwords.google")
 }
 
@@ -2821,10 +2876,14 @@ mod tests {
             "b",
             "shift+b",
             "alt",
-            "alt+b+c",
+            "win+alt+b",
         ] {
             assert_eq!(access_key_letter(no), None, "{no}");
         }
+        // multi-key combos press all non-modifier keys while Alt is held
+        assert_eq!(access_key_letter("alt+shift+k+capslock"), Some('k'));
+        assert_eq!(access_key_letters("alt+b+c"), vec!['b', 'c']);
+        assert_eq!(access_key_letter("alt+b+c"), Some('b'));
         let c = |n: &str, k: Option<&str>| (n.to_string(), k.map(str::to_string));
         let page = [
             c("Search", Some("Alt+s")),
@@ -3288,6 +3347,30 @@ mod tests {
         }
         assert!(with_shift("shift+enter") && with_shift("Shift+Return"));
         assert!(!with_shift("enter") && !with_shift("ctrl+enter"));
+        // multi-key combos with extra non-modifier keys must still be caught
+        assert!(opens_devtools_key("f12+capslock", C));
+        assert!(opens_devtools_key("ctrl+shift+i+capslock", C));
+        assert!(opens_devtools_key("capslock+f12", G));
+        assert!(closes_browser_key("ctrl+w+capslock", C));
+        assert!(closes_browser_key("alt+f4+capslock", G));
+        assert!(pastes_key("ctrl+v+capslock"));
+        assert!(pastes_key("shift+insert+capslock"));
+        // address bar shortcuts (including multi-key variants)
+        for k in [
+            "ctrl+l",
+            "Ctrl+L",
+            "alt+d",
+            "f6",
+            "shift+f6",
+            "ctrl+l+capslock",
+            "alt+d+capslock",
+            "f6+capslock",
+        ] {
+            assert!(focuses_address_bar_key(k), "{k}");
+        }
+        for k in ["l", "d", "ctrl+d", "alt+l", "f5"] {
+            assert!(!focuses_address_bar_key(k), "{k}");
+        }
     }
 
     /// A browser's own pages (settings, passwords, extensions) are known in every browser's
@@ -3313,6 +3396,12 @@ mod tests {
             "view-source:chrome://settings",
             "https://passwords.google.com/",
             "https://passwords.google.com/options?ep=1",
+            "https://passwords.google.com:443/",
+            "https://passwords.google.com./",
+            "https://passwords.google.com.:443/options",
+            "https://user@passwords.google.com/",
+            "https://user:pass@passwords.google.com:443/",
+            "https://passwords.google.:443/",
             "devtools://devtools/x",
         ] {
             assert!(browser_page(u), "{u}");
@@ -3326,6 +3415,7 @@ mod tests {
             "file:///C:/x/y.html",
             "view-source:https://example.com/",
             "https://passwords.google.com.evil.example/",
+            "https://passwords.google.com@evil.example/",
             "",
         ] {
             assert!(!browser_page(u), "{u}");
