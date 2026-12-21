@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  An <a href="https://modelcontextprotocol.io">MCP</a> server that lets <b>Claude Code, Codex, Cursor</b> and other agents<br>
+  An <a href="https://modelcontextprotocol.io">MCP</a> server that lets <b>Claude Code, Codex, Cursor</b> and other agents
   open, read and drive real Windows apps and browsers on a <b>hidden desktop</b>.<br>
   Your screen, pointer and keyboard stay yours. One 3.1 MB Rust program. No account, no cloud, no telemetry.
 </p>
