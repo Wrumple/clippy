@@ -9,9 +9,10 @@ updates:
       crates:
         patterns: ["*"]
     ignore:
-      # pinned to one version on purpose (see crates/clippy-desktop/Cargo.toml)
-      - dependency-name: "windows"
-      - dependency-name: "windows-core"
+      # the windows crates move together and `windows` is pinned to one version on purpose
+      # (crates/clippy-desktop/Cargo.toml): one of them bumped alone brings a second copy of
+      # the rest into the build
+      - dependency-name: "windows*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
