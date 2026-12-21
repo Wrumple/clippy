@@ -421,7 +421,8 @@ fn process_titles_only_the_windows_of_the_callers_desktop() {
         }
     }
     let _end = End(app);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // a busy CI runner has taken over 10 s to show Character Map's window
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
     let line = format!("1 window on desktop {C}: desktop={C} shows it");
     let mut t = String::new();
     while std::time::Instant::now() < until && !t.contains(&line) {
