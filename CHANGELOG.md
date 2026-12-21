@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2
+
+The Yes / No box looks like a Windows 11 dialog.
+
+### Changed
+
+- The box that asks before a purchase, a post, a send, an upload or a browser loan is drawn in
+  your Windows theme, light or dark, with Yes in your accent colour. It was a plain grey box.
+- The question is the large line. Where it is asked about sits under it. What is about to go
+  out is on a card of its own.
+- The box says how long it still waits: `Closes in 90 s`, counting down.
+- It has no title bar: drag it by any part that is not a button.
+- Unchanged: only a real mouse click on Yes answers Yes, the box never takes the keyboard, and
+  No is what it answers when it closes unanswered.
+
 ## 0.2.1
 
 More ways round the private-browser wall and the key checks are closed.
