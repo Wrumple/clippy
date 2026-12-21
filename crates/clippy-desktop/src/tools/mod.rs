@@ -588,9 +588,8 @@ pub fn finish_hidden(name: &str, desk: &str, from_owner: bool, r: &mut Res) {
         if let Some(Part::Text(t)) = r.parts.first_mut()
             && t.contains("no window matches")
             && !t.contains(hint)
-            // (the answer says already that there is none here, or where one is)
+            // (the answer says already that there is none here)
             && !t.contains("launch starts one")
-            && !t.contains("On the owner's own screen")
         {
             t.push_str(hint);
         }

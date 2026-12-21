@@ -655,22 +655,16 @@ pub fn resolve(want: &Value, private: &Private) -> Result<Win, String> {
                 .take(12)
                 .map(Win::line)
                 .collect();
-            // the commonest miss: the app runs on the owner's screen, the call looked on the
-            // hidden desktop
-            let theirs = if crate::desktop::on_hidden() {
-                owner_match(&text, private)
-            } else {
-                None
-            };
-            Err(no_match(&text, &some, theirs.as_ref()))
+            Err(no_match(&text, &some))
         }
     }
 }
 
 /// What a window named by words that match nothing here answers (pure): the windows that are
-/// here, or that there are none, and where a match on the owner's screen is.
-fn no_match(text: &str, here: &[String], theirs: Option<&Win>) -> String {
-    let mut s = if here.is_empty() {
+/// here, or that there are none. The owner's own screen is never searched for it: a call on a
+/// hidden desktop does not learn what the owner has open (`desktop=real` is theirs to ask for).
+fn no_match(text: &str, here: &[String]) -> String {
+    if here.is_empty() {
         format!(
             "no window matches {}: this desktop has no app windows (launch starts one)",
             q(text)
@@ -681,63 +675,7 @@ fn no_match(text: &str, here: &[String], theirs: Option<&Win>) -> String {
             q(text),
             here.join("\n")
         )
-    };
-    if let Some(w) = theirs {
-        s.push_str(&format!(
-            "\nOn the owner's own screen: {} (desktop=real, only when the owner asked for their screen; or launch it here)",
-            w.line()
-        ));
     }
-    s
-}
-
-/// The owner's window that words name best, from a call on a hidden desktop: never a private
-/// one, never an untitled helper.
-fn owner_match(text: &str, private: &Private) -> Option<Win> {
-    let mut best: Option<(u32, Win)> = None;
-    for raw in windows_of("Default") {
-        let h = HWND(raw as *mut _);
-        // SAFETY: pure queries on a window handle (a vanished one answers false / 0).
-        let (shows, ex) = unsafe {
-            (
-                IsWindowVisible(h).as_bool(),
-                GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
-            )
-        };
-        if !shows || ex & WS_EX_TOOLWINDOW.0 != 0 || cloaked(h) {
-            continue;
-        }
-        let pid = pid_of(h);
-        let title = text_of(h);
-        if title.trim().is_empty() || private.has(pid) {
-            continue;
-        }
-        let class = class_of(h);
-        let process = private.names.get(&pid).cloned().unwrap_or_default();
-        if own_prompt(&class, &process) {
-            continue;
-        }
-        let w = Win {
-            hwnd: raw,
-            title,
-            class,
-            pid,
-            process,
-            rect: frame_of(h),
-            minimized: false,
-            maximized: false,
-            topmost: false,
-            tool: false,
-            see_through: false,
-            private: false,
-            private_why: String::new(),
-        };
-        let s = score(&w, text);
-        if s > 0 && best.as_ref().is_none_or(|(b, _)| s > *b) {
-            best = Some((s, w));
-        }
-    }
-    best.map(|(_, w)| w)
 }
 
 /// Where window `h` is, said when a call is on another desktop.
@@ -1522,32 +1460,15 @@ pub fn is_own_prompt(h: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     /// A window that matches nothing: an empty desktop says so (as built it said "Windows
-    /// now:" and nothing), and a match on the owner's screen is named with how to go there.
+    /// now:" and nothing); the owner's own windows are never named.
     #[test]
-    fn a_window_that_matches_nothing_says_where_one_is() {
-        let none = no_match("Notepad", &[], None);
+    fn a_window_that_matches_nothing_says_the_desktop_is_empty() {
+        let none = no_match("Notepad", &[]);
         assert!(none.contains("this desktop has no app windows"), "{none}");
         assert!(!none.contains("Windows now"), "{none}");
-        let some = no_match("Notepad", &["0x1  calc.exe  \"Calculator\"".into()], None);
+        let some = no_match("Notepad", &["0x1  calc.exe  \"Calculator\"".into()]);
         assert!(some.contains("Windows now:\n0x1"), "{some}");
-        let theirs = Win {
-            hwnd: 0x2A,
-            title: "notes.txt - Notepad".into(),
-            class: "Notepad".into(),
-            pid: 7,
-            process: "Notepad.exe".into(),
-            rect: Rect::new(0, 0, 10, 10),
-            minimized: false,
-            maximized: false,
-            topmost: false,
-            tool: false,
-            see_through: false,
-            private: false,
-            private_why: String::new(),
-        };
-        let there = no_match("Notepad", &[], Some(&theirs));
-        assert!(there.contains("On the owner's own screen: 0x2A"), "{there}");
-        assert!(there.contains("desktop=real"), "{there}");
+        assert!(!some.contains("owner's own screen"), "{some}");
     }
 
     use super::*;

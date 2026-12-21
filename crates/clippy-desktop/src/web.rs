@@ -1063,7 +1063,8 @@ fn start(ctx: &mut Ctx, c: &crate::browser::Choice, url: &str) -> Result<(), Str
     let line = match c.kind.family {
         private::Family::Chromium => {
             if !runs_on(&folder) {
-                crate::browser::prepare_chromium(std::path::Path::new(&folder))?;
+                // (best effort: a profile that can't be prepared still starts, with its bubbles)
+                let _ = crate::browser::prepare_chromium(std::path::Path::new(&folder));
             }
             private::agent_browser_line(
                 &program,

@@ -317,7 +317,8 @@ pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
         && let Some(f) = private::profile_folder(private::Family::Chromium, &line)
         && !crate::web::runs_on(&f)
     {
-        crate::browser::prepare_chromium(std::path::Path::new(&f))?;
+        // (best effort: a profile that can't be prepared still starts, with its bubbles)
+        let _ = crate::browser::prepare_chromium(std::path::Path::new(&f));
     }
     let line = crate::web::with_test_switch(line);
     let mut a2 = a.clone();
