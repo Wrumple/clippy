@@ -52,7 +52,19 @@ jobs:
           if ($from -lt 0) { throw "CHANGELOG.md has no section '## $v'" }
           $to = $from + 1
           while ($to -lt $lines.Count -and $lines[$to] -notmatch '^## ') { $to++ }
-          $body = ($lines[($from + 1)..($to - 1)] -join "`n").Trim()
+          # a release page breaks a line wherever its text does, so a wrapped line joins the
+          # line it continues (not inside a code block, not a new list item, heading or table row)
+          $text = [System.Collections.Generic.List[string]]::new(); $code = $false
+          foreach ($l in $lines[($from + 1)..($to - 1)]) {
+            $fence = $l -match '^\s*```'
+            $last = if ($text.Count) { $text[$text.Count - 1] } else { '' }
+            if (-not $code -and -not $fence -and $l.Trim() -and $last.Trim() -and
+                $l -notmatch '^\s*([-*+]|\d+\.)\s|^\s*[#|>]' -and $last -notmatch '^\s*[#|]|^\s*```') {
+              $text[$text.Count - 1] = $last.TrimEnd() + ' ' + $l.Trim()
+            } else { $text.Add($l) }
+            if ($fence) { $code = -not $code }
+          }
+          $body = ($text -join "`n").Trim()
           $install = @(
             '## Install', '', '```powershell',
             'irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 | iex',
