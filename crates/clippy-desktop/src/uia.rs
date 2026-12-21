@@ -694,6 +694,16 @@ impl Refs {
         }
         format!("e{id}")
     }
+    /// Let go of every element the refs hold (a ref is found again by its runtime id when it
+    /// is next used). Before a close: an app whose elements a client still holds may wait for
+    /// it to let go before it ends (Edge stayed up its whole 4 s, then was ended; let go, it
+    /// ended in 0.3 s, measured).
+    pub fn release(&mut self) {
+        for e in self.map.values_mut() {
+            e.el = None;
+        }
+    }
+
     pub fn get(&self, r: &str) -> Option<&RefEntry> {
         self.map.get(&ref_number(r)?)
     }

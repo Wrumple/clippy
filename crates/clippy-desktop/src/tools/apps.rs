@@ -168,6 +168,30 @@ fn loads_gpu(pid: u32) -> bool {
     }
 }
 
+/// What one look at a new window's picture saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Black,
+    /// One colour (a slicer's OpenGL window is a white page).
+    Blank,
+    /// Anything else, or no picture to be had: the window is kept as it is.
+    Picture,
+}
+
+/// Two looks at a new window, `pause` apart -> (black looks, blank looks). Only no picture at
+/// BOTH looks changes anything ([`no_picture`]), so a picture at the first look ends it there:
+/// as built every launch waited 700 ms for a second look at a window that had drawn already.
+fn two_looks(pause: impl FnOnce(), mut look: impl FnMut() -> Look) -> (u32, u32) {
+    let count = |l: Look| (u32::from(l == Look::Black), u32::from(l == Look::Blank));
+    let first = look();
+    if first == Look::Picture {
+        return (0, 0);
+    }
+    pause();
+    let (a, b) = (count(first), count(look()));
+    (a.0 + b.0, a.1 + b.1)
+}
+
 /// What a launch does with a window that showed no picture at both looks.
 #[derive(Debug, PartialEq, Eq)]
 enum NoPicture {
@@ -288,6 +312,13 @@ pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
             return Err(crate::web::GECKO_RUNNING.into());
         }
         crate::browser::prepare_gecko(std::path::Path::new(&f))?;
+    }
+    if !gecko
+        && let Some(f) = private::profile_folder(private::Family::Chromium, &line)
+        && !crate::web::runs_on(&f)
+    {
+        // (best effort: a profile that can't be prepared still starts, with its bubbles)
+        let _ = crate::browser::prepare_chromium(std::path::Path::new(&f));
     }
     let line = crate::web::with_test_switch(line);
     let mut a2 = a.clone();
@@ -485,20 +516,22 @@ fn launch_line(ctx: &mut Ctx, a: &Value, judge: bool) -> R {
         // OpenGL window is a white page): look twice, a moment apart. A
         // Chromium window is blank while its page loads and is not judged by that
         let judge_blank = !win::still_on_hidden(&w.class);
-        let (mut black, mut blank) = (0, 0);
-        for i in 0..2 {
-            if i > 0 {
-                std::thread::sleep(Duration::from_millis(700));
-            }
-            if let Ok(im) = capture::grab_window(w.h(), w.rect) {
+        let (black, blank) = two_looks(
+            || std::thread::sleep(Duration::from_millis(700)),
+            || {
+                let Ok(im) = capture::grab_window(w.h(), w.rect) else {
+                    return Look::Picture;
+                };
                 let body = capture::client_in(w.h(), (w.rect.l, w.rect.t));
                 if im.black_body_in(body) {
-                    black += 1;
+                    Look::Black
                 } else if judge_blank && im.blank_body_in(body) {
-                    blank += 1;
+                    Look::Blank
+                } else {
+                    Look::Picture
                 }
-            }
-        }
+            },
+        );
         // only an app that draws with the graphics card is started again as a ghost: a blank
         // or black window of one that doesn't (a page still loading, a dark theme) stays, with
         // a hint (as built a plain app was ended and started again on the owner's desktop)
@@ -1064,6 +1097,35 @@ mod tests {
         // a picture at a look
         assert_eq!(no_picture(1, 0, true, unread, true), N::Keep);
         assert_eq!(no_picture(0, 0, true, unread, false), N::Keep);
+    }
+
+    /// A window that drew at the first look is not looked at again (no 700 ms pause); one
+    /// with no picture is looked at twice, a pause apart.
+    #[test]
+    fn a_window_that_drew_is_looked_at_once() {
+        use super::{Look, two_looks};
+        let mut paused = false;
+        let mut n = 0;
+        let got = two_looks(
+            || paused = true,
+            || {
+                n += 1;
+                Look::Picture
+            },
+        );
+        assert_eq!((got, paused, n), ((0, 0), false, 1));
+        for (seen, want) in [
+            ([Look::Black, Look::Black], (2, 0)),
+            ([Look::Blank, Look::Blank], (0, 2)),
+            ([Look::Black, Look::Blank], (1, 1)),
+            ([Look::Black, Look::Picture], (1, 0)),
+        ] {
+            let mut paused = false;
+            let mut it = seen.into_iter();
+            let got = two_looks(|| paused = true, || it.next().unwrap());
+            assert_eq!(got, want, "{seen:?}");
+            assert!(paused, "{seen:?}");
+        }
     }
 
     /// An app is started again as a ghost only when it loads a graphics-card library.

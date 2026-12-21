@@ -65,6 +65,31 @@ use windows::Win32::Foundation::HWND;
 pub struct Memo {
     url: String,
     next: usize,
+    /// The last whole-page walk: (window, [`page_sig`], since when the page looked like that).
+    still: Option<(isize, u64, Instant)>,
+}
+
+impl Memo {
+    /// Something was done since the last read (a press, keys, another page): the next read
+    /// watches the page for [`SMALL_PAGE_STILL`] again.
+    pub fn forget_still(&mut self) {
+        self.still = None;
+    }
+}
+
+/// Where a read's watch for a still page starts (pure): a page that looks as the last read of
+/// the same window left it has been still since then, so a second read of a small page (`from=`,
+/// `find=`, a click that changed nothing) answers at once instead of watching it 1.4 s again.
+fn carried_still(
+    memo: Option<(isize, u64, Instant)>,
+    hwnd: isize,
+    part: bool,
+    now: Instant,
+) -> (Option<u64>, Instant) {
+    match memo {
+        Some((h, sig, since)) if h == hwnd && !part => (Some(sig), since),
+        _ => (None, now),
+    }
 }
 
 pub fn schema() -> Value {
@@ -381,16 +406,47 @@ fn end_browser(pids: &[(u32, u64)], p: &private::Private) -> usize {
     }
     let procs = private::snapshot();
     let private = private::scan_with(&procs);
+    let mut ended = Vec::new();
     for (pid, born) in pids {
         if private::created(*pid) == *born {
             for m in crate::tools::run::tree_of(*pid, &procs, &mut private::created, &|x| {
                 private.has(x) && private.label(x) != private::HANDED
             }) {
-                crate::tools::run::terminate(m);
+                if crate::tools::run::terminate(m) {
+                    ended.push(m);
+                }
             }
         }
     }
+    // an end is done when the process is gone, not when it is asked: as built the close
+    // answered while they were still ending, and a start on the folder right after could meet
+    // them
+    wait_gone(&ended, Duration::from_secs(2));
     pids.len()
+}
+
+/// Wait up to `max` in all for the processes `ended` (pid, birth) to be gone.
+fn wait_gone(ended: &[(u32, u64)], max: Duration) {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let until = Instant::now() + max;
+    for (pid, born) in ended {
+        let left = until.saturating_duration_since(Instant::now());
+        // SAFETY: a handle opened to wait on the process, closed at once.
+        unsafe {
+            if let Ok(h) = OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                *pid,
+            ) {
+                if private::created_of(h) == *born {
+                    let _ = WaitForSingleObject(h, left.as_millis() as u32);
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+        }
+    }
 }
 
 /// Go to `url` in the window: the address bar's value, then Enter, as a person would. Enter is
@@ -467,7 +523,33 @@ const ADDRESS_BAR_FOCUS: &str = "the browser's address bar would not take the fo
 /// says it is loading, and its address and title were the same three looks running. The page
 /// as it is when `max` runs out is returned all the same (a page that never stops loading).
 fn settle(u: &Uia, h: HWND, was: Option<&str>, max: Duration) -> Result<uia::Node, String> {
+    settle_with(u, h, was, max, None)
+}
+
+/// How long a step's page may keep its address before it is taken as the page to read.
+const ADDRESS_WAIT: Duration = Duration::from_millis(2500);
+/// How soon after a press its page is first looked at for a change in place.
+const IN_PLACE_LOOK: Duration = Duration::from_millis(250);
+
+/// Whether the page after a step is the one to read (pure): its address moved, the press
+/// changed it in place (a button that filters, opens a menu, adds to a cart: no address
+/// changes), or [`ADDRESS_WAIT`] went by. As built only the address or the wait counted: every
+/// press that changed the page in place waited the whole 2.5 s.
+fn page_moved(address_moved: bool, changed_in_place: bool, waited: Duration) -> bool {
+    address_moved || changed_in_place || waited > ADDRESS_WAIT
+}
+
+/// [`settle`], with `in_place`: whether the page changed in place since before the step (asked
+/// only while its address has not moved, from [`IN_PLACE_LOOK`] on, until it says yes).
+fn settle_with(
+    u: &Uia,
+    h: HWND,
+    was: Option<&str>,
+    max: Duration,
+    mut in_place: Option<&mut dyn FnMut(&uia::Node) -> bool>,
+) -> Result<uia::Node, String> {
     let start = Instant::now();
+    let mut changed = false;
     let mut last: Option<uia::Node> = None;
     let mut sig: Option<(String, String)> = None;
     let mut same = 0;
@@ -476,8 +558,15 @@ fn settle(u: &Uia, h: HWND, was: Option<&str>, max: Duration) -> Result<uia::Nod
         let root = u.window(h)?;
         if let Some(doc) = u.page_doc(&root, win::page_rect(h)) {
             let url = doc.value.clone().unwrap_or_default();
-            let moved =
-                was.is_none_or(|w| w != url) || start.elapsed() > Duration::from_millis(2500);
+            let address_moved = was.is_none_or(|w| w != url);
+            if !address_moved
+                && !changed
+                && start.elapsed() >= IN_PLACE_LOOK
+                && let Some(f) = in_place.as_mut()
+            {
+                changed = f(&doc);
+            }
+            let moved = page_moved(address_moved, changed, start.elapsed());
             let blank = url.is_empty() || url == "about:blank";
             let ready = moved
                 && (!blank || start.elapsed() > Duration::from_secs(4))
@@ -587,6 +676,7 @@ fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -
         }
         None => None,
     };
+    let carried = ctx.web.still;
     let u = ctx.uia()?;
     let root = u.window(w.h())?;
     let mut doc = match doc {
@@ -611,7 +701,8 @@ fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -
     // page it went to is taken and read, three times too
     let mut walked;
     let first = Instant::now();
-    let (mut gone, mut still_since, mut seen) = (0, Instant::now(), None);
+    let (mut seen, mut still_since) = carried_still(carried, w.hwnd, part.is_some(), first);
+    let mut gone = 0;
     loop {
         match u.page(part.as_ref().unwrap_or(&doc.el), &p) {
             Ok(got) => {
@@ -739,11 +830,18 @@ fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -
         )),
         None => head.push_str(&format!("lines {from}-{last} of {total} (the end)\n")),
     }
+    let still = match (part.is_none(), seen) {
+        (true, Some(sig)) => Some((w.hwnd, sig, still_since)),
+        _ => ctx.web.still,
+    };
     if find.is_none() {
         ctx.web = Memo {
             url,
             next: last + 1,
+            still,
         };
+    } else {
+        ctx.web.still = still;
     }
     Ok(Res::text(format!("{head}\n{}", body.trim_end())))
 }
@@ -963,11 +1061,17 @@ fn start(ctx: &mut Ctx, c: &crate::browser::Choice, url: &str) -> Result<(), Str
     let folder = profile_of_key(&c.key);
     let program = format!("\"{}\" {url}", c.path.display());
     let line = match c.kind.family {
-        private::Family::Chromium => private::agent_browser_line(
-            &program,
-            &|_| folder.clone(),
-            devtools_port(crate::desktop::devtools_enabled()),
-        ),
+        private::Family::Chromium => {
+            if !runs_on(&folder) {
+                // (best effort: a profile that can't be prepared still starts, with its bubbles)
+                let _ = crate::browser::prepare_chromium(std::path::Path::new(&folder));
+            }
+            private::agent_browser_line(
+                &program,
+                &|_| folder.clone(),
+                devtools_port(crate::desktop::devtools_enabled()),
+            )
+        }
         private::Family::Gecko => {
             crate::browser::prepare_gecko(std::path::Path::new(&folder))?;
             private::gecko_browser_line(&program, &|_| folder.clone())
@@ -1073,18 +1177,31 @@ fn read_settled(ctx: &mut Ctx, w: &Win, a: &Value, doc: uia::Node, lead: &str) -
     unreachable!("the last try returns")
 }
 
-/// Do `step` in the window, wait for the page that follows, read it.
+/// Do `step` in the window, wait for the page that follows, read it. `in_place`: the step may
+/// change the page where it is (a press of a control that is no link): the page is walked just
+/// before it, and a change to it ends the wait for a new address.
 fn then_read(
     ctx: &mut Ctx,
     a: &Value,
     site: Site,
     lead: &str,
+    in_place: bool,
     step: impl FnOnce(&mut Ctx, &Win) -> Result<(), String>,
 ) -> R {
     let p = private::scan();
     let w = window_of(site, &p)?;
     let was = current_url(ctx.uia()?, &w);
     lent_page_refusal(site, was.as_deref())?;
+    let before = if in_place {
+        let u = ctx.uia()?;
+        u.window(w.h())
+            .ok()
+            .and_then(|root| u.page_doc(&root, win::page_rect(w.h())))
+            .and_then(|doc| u.page(&doc.el, &p).ok())
+            .map(|(nodes, _)| (w.hwnd, page_sig(&nodes)))
+    } else {
+        None
+    };
     step(ctx, &w)?;
     forget_own_pages();
     std::thread::sleep(Duration::from_millis(350));
@@ -1095,13 +1212,20 @@ fn then_read(
         Site::Lent(_) => window_of(site, &private::scan())?,
     };
     let u = ctx.uia()?;
-    // a press that changes the page in place (a filter, a menu) changes no address: don't wait
-    // for one
-    let doc = settle(
+    // a press that changes the page in place (a filter, a menu) changes no address: a change of
+    // the page itself ends the wait for one
+    let mut look = |doc: &uia::Node| {
+        u.page(&doc.el, &p)
+            .is_ok_and(|(nodes, _)| Some((w.hwnd, page_sig(&nodes))) != before)
+    };
+    let doc = settle_with(
         u,
         w.h(),
         was.as_deref(),
         max_wait(a).min(Duration::from_secs(6)),
+        before
+            .is_some()
+            .then_some(&mut look as &mut dyn FnMut(&uia::Node) -> bool),
     )?;
     read_settled(ctx, &w, a, doc, lead)
 }
@@ -1330,7 +1454,12 @@ pub fn web(ctx: &mut Ctx, a: &Value) -> R {
             let r = arg_str(a, "ref")
                 .ok_or("give ref (from a read)")?
                 .to_string();
-            then_read(ctx, a, site, "", |ctx, _| {
+            // a link goes to another page (its address moves when the page comes, however long
+            // the site takes): only another control is looked at for a change in place
+            let link = ctx.refs.get(&r).is_some_and(|e| {
+                e.ctype == windows::Win32::UI::Accessibility::UIA_HyperlinkControlTypeId.0
+            });
+            then_read(ctx, a, site, "", !link, |ctx, _| {
                 let done = crate::tools::run::act(ctx, &json!({"action": "click", "ref": r}))?;
                 if done.error {
                     return Err(crate::tools::text_of(&done));
@@ -1341,10 +1470,10 @@ pub fn web(ctx: &mut Ctx, a: &Value) -> R {
         "fill" | "type" => fill(ctx, a, site),
         "upload" | "attach" => upload(ctx, a, site),
         "more" | "scroll" => more(ctx, a, site),
-        "back" => then_read(ctx, a, site, "", |_, w| {
+        "back" => then_read(ctx, a, site, "", false, |_, w| {
             win::app_command(w.h(), win::APPCOMMAND_BACK)
         }),
-        "reload" | "refresh" => then_read(ctx, a, site, "", |_, w| {
+        "reload" | "refresh" => then_read(ctx, a, site, "", false, |_, w| {
             win::app_command(w.h(), win::APPCOMMAND_REFRESH)
         }),
         "tabs" | "tab" | "close_tab" => tabs(ctx, a, &action, site),
@@ -1419,7 +1548,7 @@ fn fill(ctx: &mut Ctx, a: &Value, site: Site) -> R {
             crate::tools::run::TYPING_IN_FRONT
         ));
     }
-    then_read(ctx, a, site, "", move |ctx, w| {
+    then_read(ctx, a, site, "", false, move |ctx, w| {
         let u = ctx.uia()?;
         if crate::desktop::on_hidden() {
             let _ = u.act(&el, "focus", &json!({}));
@@ -1549,7 +1678,7 @@ fn upload(ctx: &mut Ctx, a: &Value, site: Site) -> R {
         "Chose {} in the page's file picker (nothing is posted until the page's own button is pressed)",
         clip(&names, 200)
     );
-    then_read(ctx, a, site, &lead, move |ctx, w| {
+    then_read(ctx, a, site, &lead, false, move |ctx, w| {
         let guard = Dialogs::now(w.pid, w.hwnd);
         let done = crate::tools::run::act(ctx, &json!({"action": "click", "ref": r}))?;
         if done.error {
@@ -1998,6 +2127,27 @@ mod tests {
         assert!(!page_done(false, 12, ms(700), ms(700)), "the empty frame");
         assert!(!page_done(false, 12, ms(1050), ms(1200)));
         assert!(page_done(false, 12, ms(1400), ms(1400)));
+        // a press: a new address, or a change in place, ends the wait for one; else 2.5 s
+        assert!(page_moved(true, false, ms(0)));
+        assert!(page_moved(false, true, ms(300)));
+        assert!(!page_moved(false, false, ms(2400)));
+        assert!(page_moved(false, false, ms(2600)));
+        // a page that looks as the last read of its window left it was still since then
+        let t0 = Instant::now();
+        let later = t0 + ms(2000);
+        assert_eq!(
+            carried_still(Some((7, 42, t0)), 7, false, later),
+            (Some(42), t0)
+        );
+        assert_eq!(
+            carried_still(Some((7, 42, t0)), 8, false, later),
+            (None, later)
+        );
+        assert_eq!(
+            carried_still(Some((7, 42, t0)), 7, true, later),
+            (None, later)
+        );
+        assert_eq!(carried_still(None, 7, false, later), (None, later));
         assert!(page_done(false, 12, ms(0), ms(2100)), "it keeps changing");
         assert!(page_done(false, 40, ms(0), ms(0)), "a big page");
         assert!(page_done(true, 1, ms(0), ms(0)), "a part of it");

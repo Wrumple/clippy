@@ -152,6 +152,10 @@ codex mcp add clippy -- "$env:LOCALAPPDATA\Clippy\bin\clippy.exe" serve
 Any other client that speaks MCP over stdio works the same way: the command is `clippy.exe`, the
 one argument is `serve`.
 
+To hand a client only some tools, give its server entry the environment variable `CLIPPY_TOOLS`
+with their names, separated by commas (`"env": {"CLIPPY_TOOLS": "screenshot,ocr"}`). The other
+tools are neither listed nor run, and the client reads only those descriptions.
+
 ## Tools
 
 Every tool is also a command: `clippy <tool> key=value ...`. `clippy help <tool>` explains one.
@@ -391,7 +395,9 @@ Measured on one desktop PC (Windows 11, release build).
 | `launch` to first window | about 1.2 s |
 | `web` open, browser not yet running | about 2.7 s to the page as text |
 | `web` open, browser running | about 0.8 s for a full page, 2.2 s for a small one |
-| `web` read | 0.2 to 1.6 s: a page is read once it has stood still |
+| `web` read | 0.1 to 1.6 s: a page is read once it has stood still; read again, at once |
+| `web` click that changes the page in place | about 1.5 s |
+| `web` close | about 0.3 s |
 | Recording a window at 5 fps | about 1% of the PC's CPU |
 
 ## Requirements

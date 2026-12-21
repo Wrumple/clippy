@@ -42,6 +42,18 @@ pub fn acts(name: &str, a: &Value) -> bool {
     }
 }
 
+/// Whether a call closes windows or ends apps: the refs let go of their elements first
+/// ([`crate::uia::Refs::release`]).
+pub fn closes(name: &str, a: &Value) -> bool {
+    let action = a.get("action").and_then(Value::as_str).unwrap_or("");
+    match name {
+        "act" | "window" => action == "close",
+        "apps" => matches!(action, "close" | "stop"),
+        "web" => matches!(action, "close" | "stop" | "close_tab"),
+        _ => false,
+    }
+}
+
 /// The desktop's windows before a call.
 pub struct Seen {
     wins: Vec<Win>,
@@ -65,34 +77,50 @@ fn handles(w: &[Win]) -> Vec<isize> {
 
 /// The windows once the call's effect has settled: the first change within [`FIRST`], then
 /// until the list holds still for [`STILL`] (at most [`SETTLE_MAX`]); woken by window events.
+/// The loop reads only the windows' handles ([`win::shown_handles`]); the whole list, with its
+/// private scan, is read once at the end.
 fn settled(before: &[isize]) -> Option<Vec<Win>> {
+    settle(before, sorted_handles, listed)
+}
+
+fn sorted_handles() -> Vec<isize> {
+    let mut v = win::shown_handles();
+    v.sort_unstable();
+    v
+}
+
+/// [`settled`] with the reads given: `handles` the sorted handles now, `full` the whole list.
+fn settle<T>(
+    before: &[isize],
+    mut handles: impl FnMut() -> Vec<isize>,
+    full: impl FnOnce() -> T,
+) -> Option<T> {
     let t0 = Instant::now();
     let mut now = crate::wait::until(
         FIRST,
         Duration::from_millis(20),
         Some(Duration::from_millis(40)),
         || {
-            let l = listed();
-            (handles(&l) != before).then_some(l)
+            let h = handles();
+            (h != before).then_some(h)
         },
     )?;
     while t0.elapsed() < SETTLE_MAX {
-        let was = handles(&now);
         let left = SETTLE_MAX.saturating_sub(t0.elapsed()).min(STILL);
         match crate::wait::until(
             left,
             Duration::from_millis(20),
             Some(Duration::from_millis(40)),
             || {
-                let l = listed();
-                (handles(&l) != was).then_some(l)
+                let h = handles();
+                (h != now).then_some(h)
             },
         ) {
-            Some(l) => now = l,
+            Some(h) => now = h,
             None => break,
         }
     }
-    Some(now)
+    Some(full())
 }
 
 /// What a window is to the app that has it: `dialog of x.exe`, `menu of x.exe`.
@@ -220,6 +248,66 @@ fn controls(ctx: &mut Ctx, w: &Win) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The calls that close a window or end an app are the ones the refs let go before; a read
+    /// or a press keeps them.
+    #[test]
+    fn a_closing_call_is_told_apart() {
+        use serde_json::json;
+        for (name, action) in [
+            ("web", "close"),
+            ("web", "close_tab"),
+            ("window", "close"),
+            ("apps", "stop"),
+            ("apps", "close"),
+            ("act", "close"),
+        ] {
+            assert!(
+                super::closes(name, &json!({"action": action})),
+                "{name} {action}"
+            );
+        }
+        for (name, action) in [
+            ("web", "read"),
+            ("web", "click"),
+            ("window", "focus"),
+            ("act", "click"),
+        ] {
+            assert!(
+                !super::closes(name, &json!({"action": action})),
+                "{name} {action}"
+            );
+        }
+        assert!(!super::closes("apps", &json!({})));
+    }
+
+    /// The settle reads the cheap handles while it waits and the whole list once, at the end;
+    /// nothing changed is no answer and no whole read.
+    #[test]
+    fn the_settle_reads_the_whole_list_once() {
+        let before = vec![1, 2];
+        let mut reads = 0;
+        let mut seq = vec![vec![1, 2], vec![1, 2, 3], vec![1, 2, 3]].into_iter();
+        let mut wholes = 0;
+        let got = super::settle(
+            &before,
+            || {
+                reads += 1;
+                seq.next().unwrap_or_else(|| vec![1, 2, 3])
+            },
+            || {
+                wholes += 1;
+                "whole"
+            },
+        );
+        assert_eq!(got, Some("whole"));
+        assert_eq!(wholes, 1);
+        assert!(reads >= 3, "{reads}");
+        let mut wholes = 0;
+        let none = super::settle(&before, || vec![1, 2], || wholes += 1);
+        assert_eq!(none, None);
+        assert_eq!(wholes, 0);
+    }
+
     /// A drop-down's shadow and an input method's window are not what an action opened.
     #[test]
     fn shadows_and_input_method_windows_are_not_counted() {
