@@ -1,4 +1,6 @@
 # clippy
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wrumple-clippy-372774d6/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wrumple-clippy-372774d6)
+
 
 [![CI](https://github.com/Wrumple/clippy/actions/workflows/ci.yml/badge.svg)](https://github.com/Wrumple/clippy/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/Wrumple/clippy)](https://github.com/Wrumple/clippy/releases/latest)
