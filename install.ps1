@@ -1,7 +1,7 @@
 <#
   Installs clippy from its latest GitHub release:
 
-      irm https://raw.githubusercontent.com/tutlouise/clippy/main/install.ps1 | iex
+      irm https://raw.githubusercontent.com/Wrumple/clippy/main/install.ps1 | iex
 
   It downloads the release zip, checks its SHA-256 against the release's checksum file, unpacks
   it to a temporary folder and runs `clippy.exe install`. That copies the program to
@@ -19,7 +19,7 @@
     [Net.ServicePointManager]::SecurityProtocol =
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $repo = 'tutlouise/clippy'
+    $repo = 'Wrumple/clippy'
     $target = 'x86_64-pc-windows-msvc'
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'clippy needs 64-bit Windows.' }
 

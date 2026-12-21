@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tutlouise/clippy/releases/latest"><img src="https://img.shields.io/github/v/release/tutlouise/clippy?style=flat-square&label=release&labelColor=0d1420&color=5eead4" alt="Latest release"></a>
-  <a href="https://github.com/tutlouise/clippy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tutlouise/clippy/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0d1420" alt="CI"></a>
+  <a href="https://github.com/Wrumple/clippy/releases/latest"><img src="https://img.shields.io/github/v/release/Wrumple/clippy?style=flat-square&label=release&labelColor=0d1420&color=5eead4" alt="Latest release"></a>
+  <a href="https://github.com/Wrumple/clippy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Wrumple/clippy/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0d1420" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5eead4?style=flat-square&labelColor=0d1420" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-60a5fa?style=flat-square&labelColor=0d1420" alt="Windows 10 and 11">
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-server%20%2B%20CLI-b6c2d6?style=flat-square&labelColor=0d1420" alt="Model Context Protocol server and command line"></a>
@@ -34,7 +34,7 @@
 In PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/tutlouise/clippy/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Wrumple/clippy/main/install.ps1 | iex
 ```
 
 This downloads the latest release, checks its checksum and registers clippy with Claude Code and
@@ -162,8 +162,8 @@ account, nothing sent anywhere.
 
 **The one-liner** (above) is the short way. By hand:
 
-1. Download the zip from [Releases](https://github.com/tutlouise/clippy/releases/latest) and unpack
-   it anywhere. Or build it: `git clone https://github.com/tutlouise/clippy`, then
+1. Download the zip from [Releases](https://github.com/Wrumple/clippy/releases/latest) and unpack
+   it anywhere. Or build it: `git clone https://github.com/Wrumple/clippy`, then
    `cargo build --release` (the program lands in `target\release`).
 2. In that folder run `.\clippy.exe install`.
 3. Open a new terminal and run `clippy doctor`. It checks what the tools need on this PC, one line
@@ -451,7 +451,7 @@ out of what the agent sees and puts you in front of the things that cost money.
   in its process as tampering. clippy does not know which games those are.
 - **The binaries are not code-signed.** Windows SmartScreen may warn about a download. Release
   zips carry a [build attestation](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)
-  you can check with `gh attestation verify <zip> -R tutlouise/clippy`, or build from source.
+  you can check with `gh attestation verify <zip> -R Wrumple/clippy`, or build from source.
 
 </details>
 
@@ -491,7 +491,7 @@ Measured on one desktop PC (Windows 11, release build).
 
 ## Roadmap
 
-Planned, in rough order. Say what you need in [Discussions](https://github.com/tutlouise/clippy/discussions).
+Planned, in rough order. Say what you need in [Discussions](https://github.com/Wrumple/clippy/discussions).
 
 - `winget` and Scoop packages
 - Code-signed releases
@@ -600,7 +600,7 @@ apps) are read with `ocr` and pictures.
 <summary><b>Windows warned me about the download. Is it safe?</b></summary>
 
 The release is not code-signed yet, so SmartScreen does not know it. Check the zip with
-`gh attestation verify <zip> -R tutlouise/clippy`, or build from source.
+`gh attestation verify <zip> -R Wrumple/clippy`, or build from source.
 
 </details>
 
