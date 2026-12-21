@@ -21,12 +21,12 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
-base64 = "0.22"
-getrandom = "0.3"
+base64 = "0.23"
+getrandom = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"
-windows-future = "0.3"
+windows-future = "0.101"
 windows = { version = "=0.62.2", features = [
     "Foundation",
     "Foundation_Collections",
