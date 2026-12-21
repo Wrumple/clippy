@@ -1,0 +1,21 @@
+# One pull request a month for the crates and one for the workflow actions.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ["*"]
+    ignore:
+      # pinned to one version on purpose (see crates/clippy-desktop/Cargo.toml)
+      - dependency-name: "windows"
+      - dependency-name: "windows-core"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
