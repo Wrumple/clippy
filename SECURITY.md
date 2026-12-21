@@ -48,5 +48,5 @@ clippy is not a sandbox, and says so. These are known limits, not bugs:
 Release zips are built by GitHub Actions from the tagged source and carry a build attestation:
 
 ```console
-gh attestation verify clippy-<version>-x86_64-pc-windows-msvc.zip -R tutlouise/clippy
+gh attestation verify clippy-<version>-x86_64-pc-windows-msvc.zip -R Wrumple/clippy
 ```

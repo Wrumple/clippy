@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: Security report
-    url: https://github.com/tutlouise/clippy/security/advisories/new
+    url: https://github.com/Wrumple/clippy/security/advisories/new
     about: A way past one of clippy's protections. Reported privately.
   - name: Question
-    url: https://github.com/tutlouise/clippy/discussions
+    url: https://github.com/Wrumple/clippy/discussions
     about: How to do something with clippy, or whether it can.

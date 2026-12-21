@@ -78,6 +78,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $v = "${{ github.ref_name }}".TrimStart('v')
+          $files = (Get-ChildItem clippy-*.zip*).FullName
           gh release view "${{ github.ref_name }}" 2>$null
-          if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" --title "clippy $v" --notes-file notes.md }
-          gh release upload "${{ github.ref_name }}" (Get-ChildItem clippy-*.zip*).FullName --clobber
+          # a new release goes up with its files in one step: it is never the latest one with no zip
+          if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" $files --title "clippy $v" --notes-file notes.md }
+          else { gh release upload "${{ github.ref_name }}" $files --clobber }
+          if ($LASTEXITCODE -ne 0) { throw "the release was not published" }

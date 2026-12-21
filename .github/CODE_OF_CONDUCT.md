@@ -60,7 +60,7 @@ representative at an online or offline event.
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement at
-https://github.com/tutlouise/clippy/security/advisories/new (a private report:
+https://github.com/Wrumple/clippy/security/advisories/new (a private report:
 only the maintainers see it).
 All complaints will be reviewed and investigated promptly and fairly.
 
