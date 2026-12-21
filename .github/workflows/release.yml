@@ -38,7 +38,9 @@ jobs:
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/clippy.exe", "target/${{ matrix.target }}/release/clippy_ghost.dll", LICENSE, THIRD-PARTY-NOTICES.md, README.md, CHANGELOG.md, SECURITY.md $name
           Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
-          (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File "$name.zip.sha256" -Encoding ascii
+          # the line ends in LF alone: `sha256sum -c` takes a CR for part of the file's name
+          $sum = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip`n"
+          [IO.File]::WriteAllText((Join-Path $PWD "$name.zip.sha256"), $sum, [Text.Encoding]::ASCII)
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: clippy-*.zip
