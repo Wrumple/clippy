@@ -595,8 +595,12 @@ Anything that exposes its controls to Windows works best: Win32, WinForms,
 WPF, WinUI, Electron and browsers. Apps that draw everything themselves (games, canvases, some Qt
 apps) are read with `ocr` and pictures.
 
-**Windows warned me about the download.** The release is not code-signed yet. Check the zip with
-`gh attestation verify`, or build from source.
+</details>
+<details>
+<summary><b>Windows warned me about the download. Is it safe?</b></summary>
+
+The release is not code-signed yet, so SmartScreen does not know it. Check the zip with
+`gh attestation verify <zip> -R tutlouise/clippy`, or build from source.
 
 </details>
 

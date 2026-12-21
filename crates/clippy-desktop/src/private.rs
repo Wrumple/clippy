@@ -260,7 +260,8 @@ fn is_edge_by_version(orig: &str, product: &str) -> bool {
 /// Whether `dir` (or a version folder directly under it) carries the DLL pair beside Microsoft
 /// Edge (`msedge_elf.dll` + `msedge.dll`).
 fn has_edge_dlls(dir: &std::path::Path) -> bool {
-    let here = |d: &std::path::Path| d.join("msedge_elf.dll").is_file() && d.join("msedge.dll").is_file();
+    let here =
+        |d: &std::path::Path| d.join("msedge_elf.dll").is_file() && d.join("msedge.dll").is_file();
     let version_dir = |n: &str| {
         let parts: Vec<&str> = n.split('.').collect();
         parts.len() >= 3
@@ -5035,7 +5036,10 @@ mod tests {
             r#"powershell -c "Start-Process msedge -ArgumentList '--user-data-dir=C:\Temp\a','--','--disable-features=msImplicitSignin'""#,
         ] {
             assert!(!edge_signin_off(bad), "edge_signin_off must reject: {bad}");
-            assert!(launch_refusal(bad).is_some(), "launch_refusal must reject: {bad}");
+            assert!(
+                launch_refusal(bad).is_some(),
+                "launch_refusal must reject: {bad}"
+            );
         }
 
         // Valid wrapped Edge launches with msImplicitSignin disabled still pass
@@ -5045,13 +5049,20 @@ mod tests {
             r#"powershell -c "Start-Process msedge -ArgumentList '--user-data-dir=C:\Temp\a','--disable-features=msImplicitSignin'""#,
         ] {
             assert!(edge_signin_off(ok), "edge_signin_off should accept: {ok}");
-            assert_eq!(launch_refusal(ok), None, "launch_refusal should accept: {ok}");
+            assert_eq!(
+                launch_refusal(ok),
+                None,
+                "launch_refusal should accept: {ok}"
+            );
         }
 
         // PE version metadata detection for renamed Edge (never WebView2)
         assert!(is_edge_by_version("msedge.exe", ""));
         assert!(is_edge_by_version("other.exe", "Microsoft Edge"));
-        assert!(!is_edge_by_version("msedgewebview2.exe", "Microsoft Edge WebView2"));
+        assert!(!is_edge_by_version(
+            "msedgewebview2.exe",
+            "Microsoft Edge WebView2"
+        ));
         assert!(!is_edge_by_version("chrome.exe", "Google Chrome"));
 
         // Renamed Edge binary identified by sibling `msedge_elf.dll` + `msedge.dll`
@@ -5068,7 +5079,8 @@ mod tests {
             renamed.display(),
             dir.join("prof").display()
         );
-        let why = launch_refusal(&without_flag).expect("renamed Edge must require msImplicitSignin");
+        let why =
+            launch_refusal(&without_flag).expect("renamed Edge must require msImplicitSignin");
         assert!(why.contains(EDGE_NO_SIGNIN), "{why}");
 
         let with_flag = format!("{without_flag} --disable-features={EDGE_NO_SIGNIN}");

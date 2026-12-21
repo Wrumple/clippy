@@ -2,14 +2,27 @@
 
 ## 0.2.1
 
-Security hardening across browser profile detection, input gates, and lent-window isolation:
+More ways round the private-browser wall and the key checks are closed.
 
 ### Closed
 
-- **Browser command-line parsing:** replaced manual string scanning with Windows `CommandLineToArgvW` tokenization so mid-token quotes, flags embedded inside quoted URLs, single-quoted switches, bare `--` terminators, and shell wrappers cannot bypass the owner-profile privacy wall or Edge's `msImplicitSignin` guard (`--enable-features` overrides, trailing empty `--disable-features`, and renamed Edge executables detected via PE metadata / sibling DLLs are refused).
-- **Profile ownership checks:** `profile_owners` now fails closed when Chromium `Local State` exceeds 8 MB and always inspects Firefox/Gecko ownership files even when a `Local State` file exists.
-- **Multi-key combo gates:** preserved all non-modifier keys in combo parsing so trailing keys like `+capslock` can no longer mask DevTools (`F12`), close (`Ctrl+W`, `Alt+F4`), paste (`Ctrl+V`), access-key, or focus-move checks.
-- **Browser address-bar & lent-window protection:** blocked `Ctrl+L`, `Alt+D`, and `F6` on browsers, re-checked address-bar focus after focus-moving keys and `\t`, treated Omnibox/urlbar result popups as address bars, refused force-focusing lent browsers, and stripped `user@`, `:port`, trailing `.`, and `\` when matching password-manager hosts such as `passwords.google.com`.
+- A browser's command line is split the way Windows splits it. A quote in the middle of a word,
+  a switch inside a quoted address, single quotes, a bare `--` and a shell wrapped round the
+  browser (`cmd /c`, `powershell Start-Process`) no longer hide which profile it starts on.
+- Edge started with its sign-in turned back on (`--enable-features`, an empty
+  `--disable-features` at the end) is refused. An Edge under another file name is known by its
+  file details and the DLLs beside it.
+- A profile folder whose `Local State` file is over 8 MB counts as yours, and Firefox's own
+  files are checked even where a `Local State` file lies beside them.
+- A key combo is checked key by key: an extra key on the end (`f12+capslock`,
+  `ctrl+w+capslock`) no longer hides developer tools, close, paste, an access key or a key that
+  moves the focus.
+- `Ctrl+L`, `Alt+D` and `F6` are refused in a browser, the focus is checked again after a key
+  that moves it, and the address bar's list of suggestions counts as the address bar.
+- A browser you lend is never brought to the front for keys or focus: it takes them only while
+  it is already in front.
+- A password page is recognised with a user name, a port, a trailing dot or a backslash in its
+  address (`https://user@passwords.google.com:443/`).
 
 ## 0.2.0
 

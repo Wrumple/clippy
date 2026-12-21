@@ -12,7 +12,8 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Tests that need a window open it on a private desktop: running them shows nothing on your screen
-and never moves your pointer.
+and never moves your pointer. Some of them also watch for injected keys and clicks, so a program
+that sends its own while they run (PowerToys, AutoHotkey) fails one: run it again.
 
 ## Layout
 

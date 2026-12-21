@@ -451,12 +451,8 @@ fn keys_refusal(ctx: &mut Ctx, top: HWND, list: &[String]) -> Option<&'static st
     if !list.is_empty() && typing_reaches_devtools(ctx, top) {
         return Some(crate::gate::DEVTOOLS);
     }
-    let address_bar = |h: HWND| {
-        in_browser(h)
-            && list
-                .iter()
-                .any(|k| crate::gate::focuses_address_bar_key(k))
-    };
+    let address_bar =
+        |h: HWND| in_browser(h) && list.iter().any(|k| crate::gate::focuses_address_bar_key(k));
     if keys_reach(top, &address_bar) {
         return Some(ADDRESS_BAR);
     }
