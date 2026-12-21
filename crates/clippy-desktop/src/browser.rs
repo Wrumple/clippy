@@ -901,9 +901,94 @@ pub fn prepare_gecko(folder: &Path) -> Result<(), String> {
     std::fs::write(&f, GECKO_USER_JS).map_err(|e| format!("{}: {e}", f.display()))
 }
 
+/// A Chromium browser's `Preferences` text with what clippy's own browser needs set (pure):
+/// None when nothing is to change, or when the text is no JSON object (it is left as it is).
+/// - `translate.enabled` false: the browser's "Translate this page?" bubble opened as a window
+///   of its own on every page in another language (a shop abroad, a page in two languages), was
+///   reported after each press with its controls, and reading it cost an act 3.5 s.
+/// - `profile.exit_type` "Normal" (and `exited_cleanly`): a browser clippy had to end came back
+///   with a "Restore pages" bubble, a window of its own that held up its next close past the
+///   time a close is given, so it was ended again, and so on.
+pub fn chromium_prefs(text: Option<&str>) -> Option<String> {
+    use serde_json::{Value, json};
+    let mut v: Value = match text {
+        None => json!({}),
+        Some(t) => serde_json::from_str(t).ok()?,
+    };
+    let want: [(&str, &str, Value); 3] = [
+        ("translate", "enabled", json!(false)),
+        ("profile", "exit_type", json!("Normal")),
+        ("profile", "exited_cleanly", json!(true)),
+    ];
+    let mut changed = false;
+    let o = v.as_object_mut()?;
+    for (group, key, value) in want {
+        let g = o.entry(group).or_insert_with(|| json!({}));
+        let g = g.as_object_mut()?;
+        if g.get(key) != Some(&value) {
+            g.insert(key.into(), value);
+            changed = true;
+        }
+    }
+    changed.then(|| v.to_string())
+}
+
+/// Make clippy's own Chromium profile folder ready for a start ([`chromium_prefs`] into
+/// `Default\Preferences`, by a whole new file put in place). Only while no browser runs on it:
+/// a running one owns the file and writes over it.
+pub fn prepare_chromium(folder: &Path) -> Result<(), String> {
+    let dir = folder.join("Default");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let f = dir.join("Preferences");
+    let had = std::fs::read_to_string(&f).ok();
+    let Some(new) = chromium_prefs(had.as_deref()) else {
+        return Ok(());
+    };
+    let tmp = dir.join("Preferences.clippy");
+    std::fs::write(&tmp, new).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &f).map_err(|e| format!("{}: {e}", f.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clippy's Chromium browser starts with its Translate and Restore pages bubbles off; the
+    /// rest of the browser's own preferences are kept, and text that is no JSON is left alone.
+    #[test]
+    fn clippys_chromium_profile_has_translate_off_and_keeps_the_rest() {
+        let fresh = chromium_prefs(None).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fresh).unwrap(),
+            serde_json::json!({"profile": {"exit_type": "Normal", "exited_cleanly": true},
+                "translate": {"enabled": false}})
+        );
+        let had = r#"{"profile":{"name":"Profile 1","exit_type":"Crashed"},"translate":{"enabled":true,"x":1}}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&chromium_prefs(Some(had)).unwrap()).unwrap();
+        assert_eq!(v["translate"]["enabled"], false);
+        assert_eq!(v["translate"]["x"], 1);
+        assert_eq!(v["profile"]["name"], "Profile 1");
+        assert_eq!(
+            v["profile"]["exit_type"], "Normal",
+            "no Restore pages bubble"
+        );
+        assert_eq!(
+            chromium_prefs(Some(&fresh)),
+            None,
+            "already off: not written"
+        );
+        assert_eq!(chromium_prefs(Some("not json")), None);
+        assert_eq!(chromium_prefs(Some("[1]")), None);
+        assert_eq!(chromium_prefs(Some(r#"{"translate":7}"#)), None);
+        let dir = std::env::temp_dir().join(format!("clippy-prefs-{}", std::process::id()));
+        prepare_chromium(&dir).unwrap();
+        let on_disk = std::fs::read_to_string(dir.join("Default").join("Preferences")).unwrap();
+        assert_eq!(on_disk, fresh);
+        prepare_chromium(&dir).unwrap();
+        assert!(!dir.join("Default").join("Preferences.clippy").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Every name the setting takes is one kind; a file is known by its name and its product,
     /// and Chrome for Testing (Playwright's) is not Chrome.

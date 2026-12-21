@@ -236,9 +236,18 @@ pub fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
-/// Every top-level window that shows (or is minimized), front to back. `all` adds tool windows
-/// and untitled ones (popups, overlays).
-pub fn list(all: bool, private: &Private) -> Vec<Win> {
+/// A top-level window that passed [`shown_windows`]: what [`list`] has read of it so far.
+struct Shown {
+    h: HWND,
+    iconic: bool,
+    ex: u32,
+    style: u32,
+    rect: Rect,
+}
+
+/// The top-level windows that show (or are minimized), front to back, read from the windows
+/// alone: no process is looked at. `all` keeps windows parked off every monitor.
+fn shown_windows(all: bool) -> Vec<Shown> {
     let mut hwnds: Vec<isize> = Vec::new();
     unsafe extern "system" fn visit(h: HWND, lp: LPARAM) -> BOOL {
         // SAFETY: lp is the &mut Vec passed below, alive for the whole EnumWindows call.
@@ -250,12 +259,10 @@ pub fn list(all: bool, private: &Private) -> Vec<Win> {
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM(&mut hwnds as *mut Vec<isize> as isize));
     }
-    let mut names: HashMap<u32, String> = HashMap::new();
-    let procs = private::snapshot();
-    for p in &procs {
-        names.insert(p.pid, p.name.clone());
-    }
     let screen = virtual_screen();
+    // a call on the ghost apps sees their windows and no other, with the styles the app gave
+    // them (every ghost window is a tool window by our own hand)
+    let ghost_call = crate::desktop::ghost();
     let mut out = Vec::new();
     for raw in hwnds {
         let h = HWND(raw as *mut _);
@@ -272,9 +279,6 @@ pub fn list(all: bool, private: &Private) -> Vec<Win> {
         if !visible || (cloaked(h) && !crate::ghost::is_ghost(h)) {
             continue;
         }
-        // a call on the ghost apps sees their windows and no other, with the styles the app
-        // gave them (every ghost window is a tool window by our own hand)
-        let ghost_call = crate::desktop::ghost();
         if ghost_call && !crate::ghost::is_ghost(h) {
             continue;
         }
@@ -291,23 +295,70 @@ pub fn list(all: bool, private: &Private) -> Vec<Win> {
         if !iconic && !all && !ghost_call && rect.intersect(&screen).empty() {
             continue;
         }
+        out.push(Shown {
+            h,
+            iconic,
+            ex,
+            style,
+            rect,
+        });
+    }
+    out
+}
+
+/// The handles [`list`]`(true, ..)` lists, front to back, read without a look at any process:
+/// what a loop that only asks "did the windows change?" reads (a whole [`list`] with its
+/// private scan cost 25-150 ms a time on a busy PC, and the settle after an act read it every
+/// 20 ms).
+pub fn shown_handles() -> Vec<isize> {
+    shown_windows(true)
+        .into_iter()
+        .map(|s| s.h.0 as isize)
+        .collect()
+}
+
+/// Every top-level window that shows (or is minimized), front to back. `all` adds tool windows
+/// and untitled ones (popups, overlays). Processes are named from the scan's own snapshot
+/// (`private.names`); one that started since is looked up once.
+pub fn list(all: bool, private: &Private) -> Vec<Win> {
+    let mut late: Option<HashMap<u32, String>> = None;
+    let mut name_of = |pid: u32| -> String {
+        if let Some(n) = private.names.get(&pid) {
+            return n.clone();
+        }
+        late.get_or_insert_with(|| {
+            private::snapshot()
+                .into_iter()
+                .map(|p| (p.pid, p.name))
+                .collect()
+        })
+        .get(&pid)
+        .cloned()
+        .unwrap_or_else(|| "?".into())
+    };
+    let mut out = Vec::new();
+    for Shown {
+        h,
+        iconic,
+        ex,
+        style,
+        rect,
+    } in shown_windows(all)
+    {
         let title = text_of(h);
         let tool = ex & WS_EX_TOOLWINDOW.0 != 0;
-        if !all && (tool || title.trim().is_empty()) {
-            // a private window still counts: its box must be blacked out of screen pictures
-            let pid = pid_of(h);
-            if !private.has(pid) {
-                continue;
-            }
-        }
         let pid = pid_of(h);
+        // a private window still counts: its box must be blacked out of screen pictures
+        if !all && (tool || title.trim().is_empty()) && !private.has(pid) {
+            continue;
+        }
         let class = class_of(h);
-        let process = names.get(&pid).cloned().unwrap_or_else(|| "?".into());
+        let process = name_of(pid);
         // clippy's own question to the owner is theirs alone to answer
         let prompt = own_prompt(&class, &process);
         let is_private = private.has(pid) || prompt;
         out.push(Win {
-            hwnd: raw,
+            hwnd: h.0 as isize,
             title,
             class,
             pid,
@@ -604,13 +655,89 @@ pub fn resolve(want: &Value, private: &Private) -> Result<Win, String> {
                 .take(12)
                 .map(Win::line)
                 .collect();
-            Err(format!(
-                "no window matches {}. Windows now:\n{}",
-                q(&text),
-                some.join("\n")
-            ))
+            // the commonest miss: the app runs on the owner's screen, the call looked on the
+            // hidden desktop
+            let theirs = if crate::desktop::on_hidden() {
+                owner_match(&text, private)
+            } else {
+                None
+            };
+            Err(no_match(&text, &some, theirs.as_ref()))
         }
     }
+}
+
+/// What a window named by words that match nothing here answers (pure): the windows that are
+/// here, or that there are none, and where a match on the owner's screen is.
+fn no_match(text: &str, here: &[String], theirs: Option<&Win>) -> String {
+    let mut s = if here.is_empty() {
+        format!(
+            "no window matches {}: this desktop has no app windows (launch starts one)",
+            q(text)
+        )
+    } else {
+        format!(
+            "no window matches {}. Windows now:\n{}",
+            q(text),
+            here.join("\n")
+        )
+    };
+    if let Some(w) = theirs {
+        s.push_str(&format!(
+            "\nOn the owner's own screen: {} (desktop=real, only when the owner asked for their screen; or launch it here)",
+            w.line()
+        ));
+    }
+    s
+}
+
+/// The owner's window that words name best, from a call on a hidden desktop: never a private
+/// one, never an untitled helper.
+fn owner_match(text: &str, private: &Private) -> Option<Win> {
+    let mut best: Option<(u32, Win)> = None;
+    for raw in windows_of("Default") {
+        let h = HWND(raw as *mut _);
+        // SAFETY: pure queries on a window handle (a vanished one answers false / 0).
+        let (shows, ex) = unsafe {
+            (
+                IsWindowVisible(h).as_bool(),
+                GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
+            )
+        };
+        if !shows || ex & WS_EX_TOOLWINDOW.0 != 0 || cloaked(h) {
+            continue;
+        }
+        let pid = pid_of(h);
+        let title = text_of(h);
+        if title.trim().is_empty() || private.has(pid) {
+            continue;
+        }
+        let class = class_of(h);
+        let process = private.names.get(&pid).cloned().unwrap_or_default();
+        if own_prompt(&class, &process) {
+            continue;
+        }
+        let w = Win {
+            hwnd: raw,
+            title,
+            class,
+            pid,
+            process,
+            rect: frame_of(h),
+            minimized: false,
+            maximized: false,
+            topmost: false,
+            tool: false,
+            see_through: false,
+            private: false,
+            private_why: String::new(),
+        };
+        let s = score(&w, text);
+        if s > 0 && best.as_ref().is_none_or(|(b, _)| s > *b) {
+            best = Some((s, w));
+        }
+    }
+    best.map(|(_, w)| w)
 }
 
 /// Where window `h` is, said when a call is on another desktop.
@@ -1394,6 +1521,35 @@ pub fn is_own_prompt(h: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A window that matches nothing: an empty desktop says so (as built it said "Windows
+    /// now:" and nothing), and a match on the owner's screen is named with how to go there.
+    #[test]
+    fn a_window_that_matches_nothing_says_where_one_is() {
+        let none = no_match("Notepad", &[], None);
+        assert!(none.contains("this desktop has no app windows"), "{none}");
+        assert!(!none.contains("Windows now"), "{none}");
+        let some = no_match("Notepad", &["0x1  calc.exe  \"Calculator\"".into()], None);
+        assert!(some.contains("Windows now:\n0x1"), "{some}");
+        let theirs = Win {
+            hwnd: 0x2A,
+            title: "notes.txt - Notepad".into(),
+            class: "Notepad".into(),
+            pid: 7,
+            process: "Notepad.exe".into(),
+            rect: Rect::new(0, 0, 10, 10),
+            minimized: false,
+            maximized: false,
+            topmost: false,
+            tool: false,
+            see_through: false,
+            private: false,
+            private_why: String::new(),
+        };
+        let there = no_match("Notepad", &[], Some(&theirs));
+        assert!(there.contains("On the owner's own screen: 0x2A"), "{there}");
+        assert!(there.contains("desktop=real"), "{there}");
+    }
+
     use super::*;
 
     /// `process` names where a process's other windows are, never what they say.

@@ -3234,6 +3234,9 @@ pub struct Private {
     /// The windows of it at those pages (handle, title), named in the refusal; handle 0 when
     /// the owner's desktop couldn't be looked at.
     pub own_page_windows: Vec<(isize, String)>,
+    /// Every process's file name by pid, from the snapshot the scan was made of: the window
+    /// list names processes from it instead of taking a second snapshot.
+    pub names: HashMap<u32, String>,
 }
 
 impl Private {
@@ -3357,6 +3360,7 @@ pub fn scan_with(procs: &[Proc]) -> Private {
         }
     }
     wall_own_pages(&mut p, crate::web::lent_own_page_windows);
+    p.names = procs.iter().map(|pr| (pr.pid, pr.name.clone())).collect();
     p
 }
 

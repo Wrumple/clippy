@@ -242,12 +242,51 @@ pub fn pinned_default(pin: &std::sync::OnceLock<bool>, read: impl FnOnce() -> bo
     on
 }
 
-/// Every tool: the core ones ([`TOOLS`]), then the extension's.
+/// Every tool: the core ones ([`TOOLS`]), then the extension's; only those named in
+/// `<PREFIX>_TOOLS` when it is set ([`only`]). A tool left out is neither listed nor called, over
+/// MCP or the command line.
 pub fn all() -> impl Iterator<Item = &'static Tool> {
     let t = TOOLS.iter();
     #[cfg(test)]
     let t = t.chain(TEST_TOOLS.iter());
+    let only = only();
     t.chain(crate::ext::ext().tools.iter())
+        .filter(move |t| only.is_none_or(|names| names.iter().any(|n| n == t.name)))
+}
+
+/// `<PREFIX>_TOOLS` (`CLIPPY_TOOLS`): a comma-separated list of the tools a client may use, read
+/// once. Unset or blank: every tool. A client given a few tools reads only their descriptions.
+fn only() -> Option<&'static [String]> {
+    static ONLY: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        let raw = std::env::var(crate::ext::brand().env("TOOLS")).ok()?;
+        parse_only(&raw)
+    })
+    .as_deref()
+}
+
+/// The names in a `<PREFIX>_TOOLS` value; None when it names none.
+fn parse_only(raw: &str) -> Option<Vec<String>> {
+    let names: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+#[cfg(test)]
+mod only_tests {
+    #[test]
+    fn a_tools_list_is_read_as_names() {
+        assert_eq!(super::parse_only(""), None);
+        assert_eq!(super::parse_only(" , "), None);
+        assert_eq!(
+            super::parse_only("screenshot, ocr,"),
+            Some(vec!["screenshot".to_string(), "ocr".to_string()])
+        );
+    }
 }
 
 pub fn find(name: &str) -> Option<&'static Tool> {
@@ -549,6 +588,9 @@ pub fn finish_hidden(name: &str, desk: &str, from_owner: bool, r: &mut Res) {
         if let Some(Part::Text(t)) = r.parts.first_mut()
             && t.contains("no window matches")
             && !t.contains(hint)
+            // (the answer says already that there is none here, or where one is)
+            && !t.contains("launch starts one")
+            && !t.contains("On the owner's own screen")
         {
             t.push_str(hint);
         }
@@ -635,6 +677,19 @@ pub fn call_here(ctx: &mut Ctx, name: &str, args: Value) -> Res {
             }
         }
         let watch = changes::acts(name, &args);
+        #[cfg(windows)]
+        if changes::closes(name, &args) {
+            ctx.refs.release();
+        }
+        // a web read answers a still page at once only when nothing was done since the last
+        let web_read = name == "web"
+            && args
+                .get("action")
+                .and_then(Value::as_str)
+                .is_none_or(|a| a.eq_ignore_ascii_case("read"));
+        if !web_read && (watch || name == "web") {
+            ctx.web.forget_still();
+        }
         let before = watch.then(changes::Seen::now);
         // an MCP server's call on the owner's desktop: a refusal of their browser names the ask
         let offer = !ctx.cli && ctx.desk.is_none() && !ctx.ai_session;
