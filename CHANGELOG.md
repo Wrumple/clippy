@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0
+
+Faster answers, and a client can be given only some tools.
+
+### Added
+
+- `CLIPPY_TOOLS` in a client's server entry limits it to the tools it names
+  (`"env": {"CLIPPY_TOOLS": "screenshot,ocr"}`). The others are neither listed nor run. See the
+  README.
+
+### Faster
+
+- `web close` takes 0.3 s instead of 4.3 s: clippy lets go of the browser's controls first, so
+  it exits by itself instead of being ended.
+- A `web click` on a button that changes the page in place (a filter, a menu, Add to cart)
+  answers in about 1.5 s instead of 3.7 s.
+- A page read a second time, with nothing done in between, answers in 0.13 s instead of 1.6 s.
+- `web back` on a page in another language takes 2.6 s instead of 6.2 s.
+- `act click` answers in about 0.3 s instead of 1.3 s. The first `overview` of a session takes
+  55 ms instead of 233 ms.
+- `launch` skips its 0.7 s second look when the window has already drawn.
+
+### Changed
+
+- clippy's own Chromium browser no longer offers to translate a page, and no longer shows a
+  Restore pages bubble after it was ended. Your own browser is unchanged.
+- A window name that matches nothing says the desktop is empty, or lists the windows that are
+  there.
+
 ## 0.2.2
 
 The Yes / No box looks like a Windows 11 dialog.
