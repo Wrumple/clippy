@@ -270,6 +270,13 @@ You sign in to each site once, yourself. Your own browser is lent only by your Y
 minutes. Before anything is bought, posted, sent or uploaded, a box on your screen shows what is
 going out, and only your click answers it.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ask-dark.png">
+    <img src="assets/ask-light.png" width="448" alt="The box clippy puts on your screen before a post: Post this as you on x.com? The text about to go out, a clock counting down from 90 seconds, and the buttons Yes and No.">
+  </picture>
+</p>
+
 <details>
 <summary><b>How signing in, lending and the questions work</b></summary>
 

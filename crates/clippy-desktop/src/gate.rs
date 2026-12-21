@@ -1965,16 +1965,30 @@ pub use ask::{ask, ask_in, owner_posts, owner_sends, owner_uploads, owner_yes};
 #[cfg(windows)]
 mod ask {
     use super::{Answer, WAIT_MS, question};
-    use std::cell::Cell;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use std::cell::{Cell, RefCell};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
     use windows::Win32::Graphics::Gdi::{
-        COLOR_BTNFACE, CreateFontIndirectW, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject,
-        DrawTextW, GetDC, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-        MonitorFromPoint, ReleaseDC, SelectObject,
+        BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
+        CreateFontIndirectW, CreatePen, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
+        DT_EDITCONTROL, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+        DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetMonitorInfoW,
+        GetTextFaceW, HALFTONE, HDC, HFONT, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTOPRIMARY,
+        MONITORINFO, MonitorFromPoint, PAINTSTRUCT, PS_INSIDEFRAME, ReleaseDC, RoundRect, SRCCOPY,
+        SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt,
+        TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
+    };
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    };
     use windows::Win32::UI::Input::{
         GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE,
     };
@@ -1987,14 +2001,510 @@ mod ask {
     pub(super) const IDYES: i32 = 6;
     pub(super) const IDNO: i32 = 7;
     pub(super) const IDTIMEOUT: i32 = 32000;
+    #[cfg(test)]
+    thread_local! {
+        /// The pictures test's theme and scale in place of the PC's: (light, dpi).
+        pub static TEST_FACE: Cell<Option<(bool, i32)>> = const { Cell::new(None) };
+    }
+
+    /// The pointer left a window that asked to be told ([`hot`]), as `winuser.h` numbers it.
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    /// The box's timers: the one that ends it unanswered, and the one its clock counts by.
+    const TIMER_END: usize = 1;
+    const TIMER_CLOCK: usize = 2;
     thread_local! {
         static ANSWER: Cell<i32> = const { Cell::new(0) };
         static SHOWN: Cell<u64> = const { Cell::new(0) };
         static ARM: Cell<u64> = const { Cell::new(ARM_MS) };
-        /// The Yes button's own window procedure (it is subclassed).
+        /// The Yes button's own window procedure (it is subclassed), and the No button's.
         static YES_PROC: Cell<isize> = const { Cell::new(0) };
+        static NO_PROC: Cell<isize> = const { Cell::new(0) };
         /// The left button went down on Yes, from the mouse itself.
         static PRESSED: Cell<bool> = const { Cell::new(false) };
+        /// The button the pointer is over ([`IDYES`], [`IDNO`]), 0 for neither.
+        static HOT: Cell<i32> = const { Cell::new(0) };
+        /// What the box on this thread shows, for its painting.
+        static FACE: RefCell<Option<Face>> = const { RefCell::new(None) };
+    }
+
+    /// The box's colours (`0xRRGGBB`): those of Windows 11's own dialogs in the owner's theme,
+    /// Yes in their accent colour.
+    #[derive(Clone, Copy)]
+    struct Look {
+        /// Behind the question, and behind the buttons.
+        top: u32,
+        bottom: u32,
+        /// The line between the two, and the box's edge.
+        line: u32,
+        edge: u32,
+        /// Behind what is about to go out, and that card's edge.
+        card: u32,
+        card_edge: u32,
+        /// The question; the line under it; the name and the clock.
+        text: u32,
+        soft: u32,
+        faint: u32,
+        /// Yes, and the word on it.
+        accent: u32,
+        on_accent: u32,
+        /// No, No under the pointer, and its edge.
+        plain: u32,
+        plain_hot: u32,
+        plain_edge: u32,
+    }
+
+    const DARK: Look = Look {
+        top: 0x2B2B2B,
+        bottom: 0x202020,
+        line: 0x1D1D1D,
+        edge: 0x454545,
+        card: 0x232323,
+        card_edge: 0x3A3A3A,
+        text: 0xFFFFFF,
+        soft: 0xCFCFCF,
+        faint: 0x9D9D9D,
+        accent: 0x60CDFF,
+        on_accent: 0x000000,
+        plain: 0x2D2D2D,
+        plain_hot: 0x343434,
+        plain_edge: 0x3A3A3A,
+    };
+
+    const LIGHT: Look = Look {
+        top: 0xFFFFFF,
+        bottom: 0xF3F3F3,
+        line: 0xE5E5E5,
+        edge: 0xC8C8C8,
+        card: 0xF7F7F7,
+        card_edge: 0xE5E5E5,
+        text: 0x1B1B1B,
+        soft: 0x5F5F5F,
+        faint: 0x8A8A8A,
+        accent: 0x005FB8,
+        on_accent: 0xFFFFFF,
+        plain: 0xFBFBFB,
+        plain_hot: 0xF6F6F6,
+        plain_edge: 0xD4D4D4,
+    };
+
+    /// The box's width and its margin, in 96-dpi units.
+    const WIDTH: i32 = 448;
+    const PAD: i32 = 24;
+
+    /// What the box shows and where: made once as it opens, read at every painting.
+    struct Face {
+        look: Look,
+        /// Device pixels in 96 units.
+        dpi: i32,
+        /// The question's font, the font of the rest, and the small one of the name and clock.
+        title: HFONT,
+        body: HFONT,
+        small: HFONT,
+        /// What is asked, where, and what goes out ([`parts`]), with the box each is drawn in.
+        asked: (Vec<u16>, RECT),
+        at: (Vec<u16>, RECT),
+        out: (Vec<u16>, RECT),
+        /// The card `out` sits on.
+        card: RECT,
+        /// Where the question's ground ends and the buttons' begins; the box's size.
+        split: i32,
+        size: (i32, i32),
+        wait_ms: u32,
+        /// Windows rounds the corners and draws the edge (Windows 11): else the box draws it.
+        round: bool,
+    }
+
+    /// A question as the box lays it out (pure): what is asked (its first paragraph), where
+    /// (its second), and the rest: what is about to go out, or what a yes allows.
+    pub(super) fn parts(text: &str) -> (&str, &str, &str) {
+        let mut p = text.splitn(3, "\n\n").map(str::trim);
+        (
+            p.next().unwrap_or(""),
+            p.next().unwrap_or(""),
+            p.next().unwrap_or(""),
+        )
+    }
+
+    /// `0xRRGGBB` as GDI takes a colour (pure).
+    fn rgb(c: u32) -> COLORREF {
+        COLORREF(((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF))
+    }
+
+    /// `a` over `b`, `part` of 256 of it `a` (pure).
+    pub(super) fn mix(a: u32, b: u32, part: u32) -> u32 {
+        let ch = |s: u32| (((a >> s) & 0xFF) * part + ((b >> s) & 0xFF) * (256 - part)) / 256;
+        (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    }
+
+    /// Whether black words read better on `c` than white ones (pure).
+    pub(super) fn bright(c: u32) -> bool {
+        ((c >> 16) & 0xFF) * 299 + ((c >> 8) & 0xFF) * 587 + (c & 0xFF) * 114 > 150_000
+    }
+
+    /// A value of the owner's under `HKEY_CURRENT_USER`, read into `out`: how many bytes.
+    fn setting(
+        key: PCWSTR,
+        name: PCWSTR,
+        kind: REG_ROUTINE_FLAGS,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let mut n = out.len() as u32;
+        // SAFETY: an out buffer with its length; both strings are literals.
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                kind,
+                None,
+                Some(out.as_mut_ptr().cast()),
+                Some(&mut n),
+            )
+        };
+        (r.0 == 0).then_some(n as usize)
+    }
+
+    /// The owner's theme and accent colour as Windows keeps them: the dark look and Windows'
+    /// own blue where it keeps none.
+    fn look() -> Look {
+        let mut four = [0u8; 4];
+        let light = setting(
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            &mut four,
+        ) == Some(4)
+            && four != [0; 4];
+        #[cfg(test)]
+        let light = TEST_FACE.with(Cell::get).map_or(light, |(l, _)| l);
+        let mut look = if light { LIGHT } else { DARK };
+        // the accent's eight shades, light to dark, four bytes each (red, green, blue, a spare):
+        // Windows draws a dialog's main button in the second on dark, the fifth on light
+        let mut shades = [0u8; 32];
+        if setting(
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"),
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            &mut shades,
+        ) == Some(32)
+        {
+            let at = if light { 16 } else { 4 };
+            look.accent = ((shades[at] as u32) << 16)
+                | ((shades[at + 1] as u32) << 8)
+                | shades[at + 2] as u32;
+            look.on_accent = if bright(look.accent) {
+                0x000000
+            } else {
+                0xFFFFFF
+            };
+        }
+        look
+    }
+
+    /// A font of Windows 11's own dialogs (`face`, `size` px, `weight` 400 or 600), or Segoe UI
+    /// on a PC that has no such face.
+    fn font(dc: HDC, face: &str, size: i32, weight: i32) -> HFONT {
+        let make = |face: &str| {
+            let mut lf = LOGFONTW {
+                lfHeight: -size,
+                lfWeight: weight,
+                lfQuality: CLEARTYPE_QUALITY,
+                ..Default::default()
+            };
+            for (to, from) in lf.lfFaceName.iter_mut().zip(face.encode_utf16().take(31)) {
+                *to = from;
+            }
+            // SAFETY: a font from a structure of this function's own.
+            unsafe { CreateFontIndirectW(&lf) }
+        };
+        let f = make(face);
+        let mut got = [0u16; 64];
+        // SAFETY: the font is selected, asked its real face, and the old one put back.
+        unsafe {
+            let old = SelectObject(dc, f.into());
+            GetTextFaceW(dc, Some(&mut got));
+            SelectObject(dc, old);
+        }
+        if String::from_utf16_lossy(&got).trim_end_matches('\0') == face {
+            return f;
+        }
+        // SAFETY: the font made above, selected nowhere.
+        let _ = unsafe { DeleteObject(f.into()) };
+        make("Segoe UI")
+    }
+
+    /// How text wraps in the box: at words, a word longer than a line (an address, a path) at
+    /// its letters, and `&` is a letter.
+    const WRAP: DRAW_TEXT_FORMAT =
+        DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0 | DT_NOPREFIX.0);
+
+    /// How tall `text` stands in `font` at `width` (0 for no text).
+    fn tall(dc: HDC, font: HFONT, text: &[u16], width: i32) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut r = RECT {
+            right: width,
+            ..Default::default()
+        };
+        let mut t = text.to_vec();
+        // SAFETY: measures a copy of the text in the font; the old font is put back.
+        unsafe {
+            let old = SelectObject(dc, font.into());
+            DrawTextW(dc, &mut t, &mut r, WRAP | DT_CALCRECT);
+            SelectObject(dc, old);
+        }
+        r.bottom
+    }
+
+    /// `text` on `dc` in `font` and the colour `ink`, in `r`.
+    fn words(dc: HDC, font: HFONT, ink: u32, text: &[u16], mut r: RECT, how: DRAW_TEXT_FORMAT) {
+        if text.is_empty() {
+            return;
+        }
+        let mut t = text.to_vec();
+        // SAFETY: draws a copy of the text; the old font is put back.
+        unsafe {
+            let old = SelectObject(dc, font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, rgb(ink));
+            DrawTextW(dc, &mut t, &mut r, how);
+            SelectObject(dc, old);
+        }
+    }
+
+    /// `r` of `dc` in one colour.
+    fn fill(dc: HDC, r: RECT, colour: u32) {
+        // SAFETY: a brush made and freed here.
+        unsafe {
+            let b = CreateSolidBrush(rgb(colour));
+            FillRect(dc, &r, b);
+            let _ = DeleteObject(b.into());
+        }
+    }
+
+    /// A box with round corners on `dc`: `fill` inside a one-pixel `edge`, on `ground`. Drawn at
+    /// four times its size and shrunk, which smooths the corners (GDI's own are stepped).
+    fn rounded(dc: HDC, r: RECT, radius: i32, fill_: u32, edge: u32, ground: u32) {
+        const BIG: i32 = 4;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        // SAFETY: a picture in memory, drawn, copied to `dc` and freed here.
+        unsafe {
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp = CreateCompatibleBitmap(dc, w * BIG, h * BIG);
+            let old_bmp = SelectObject(mem, bmp.into());
+            fill(
+                mem,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: w * BIG,
+                    bottom: h * BIG,
+                },
+                ground,
+            );
+            let pen = CreatePen(PS_INSIDEFRAME, BIG, rgb(edge));
+            let brush = CreateSolidBrush(rgb(fill_));
+            let (old_pen, old_brush) = (
+                SelectObject(mem, pen.into()),
+                SelectObject(mem, brush.into()),
+            );
+            let _ = RoundRect(
+                mem,
+                0,
+                0,
+                w * BIG,
+                h * BIG,
+                radius * 2 * BIG,
+                radius * 2 * BIG,
+            );
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None);
+            let _ = StretchBlt(
+                dc,
+                r.left,
+                r.top,
+                w,
+                h,
+                Some(mem),
+                0,
+                0,
+                w * BIG,
+                h * BIG,
+                SRCCOPY,
+            );
+            SelectObject(mem, old_pen);
+            SelectObject(mem, old_brush);
+            SelectObject(mem, old_bmp);
+            let _ = DeleteObject(pen.into());
+            let _ = DeleteObject(brush.into());
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+        }
+    }
+
+    /// How long the box still waits, as its clock says it (pure): whole seconds, rounded up.
+    pub(super) fn clock(wait_ms: u32, gone_ms: u64) -> String {
+        let left = (wait_ms as u64).saturating_sub(gone_ms).div_ceil(1000);
+        format!("Closes in {left} s")
+    }
+
+    /// The strip of the box its name and clock are on, in the box's own pixels.
+    fn head(dpi: i32, width: i32) -> RECT {
+        RECT {
+            left: PAD * dpi / 96,
+            top: 16 * dpi / 96,
+            right: width - PAD * dpi / 96,
+            bottom: 38 * dpi / 96,
+        }
+    }
+
+    /// The box's face: its name and the time left, the question, where it is asked about, what
+    /// is about to go out on a card, and the buttons' ground under a line. Drawn in memory and
+    /// shown in one copy, so a second of the clock never flickers.
+    fn paint(h: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        // SAFETY: this thread's own window, between its BeginPaint and EndPaint.
+        unsafe {
+            let screen = BeginPaint(h, &mut ps);
+            draw(screen);
+            let _ = EndPaint(h, &ps);
+        }
+    }
+
+    /// [`paint`] onto `screen`: the window's own DC, or one Windows hands it to be printed on.
+    fn draw(screen: HDC) {
+        FACE.with(|f| {
+            let f = f.borrow();
+            if let Some(s) = f.as_ref() {
+                let (w, hh) = s.size;
+                let one = (s.dpi / 96).max(1);
+                // SAFETY: a picture in memory of the window's size, freed below.
+                let (dc, bmp, old) = unsafe {
+                    let dc = CreateCompatibleDC(Some(screen));
+                    let bmp = CreateCompatibleBitmap(screen, w, hh);
+                    (dc, bmp, SelectObject(dc, bmp.into()))
+                };
+                let at = |l, t, r, b| RECT {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                };
+                fill(dc, at(0, 0, w, s.split), s.look.top);
+                fill(dc, at(0, s.split, w, hh), s.look.bottom);
+                fill(dc, at(0, s.split, w, s.split + one), s.look.line);
+                let strip = head(s.dpi, w);
+                let name: Vec<u16> = "Clippy".encode_utf16().collect();
+                let one_line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+                words(dc, s.small, s.look.soft, &name, strip, one_line);
+                // SAFETY: a clock read.
+                let gone = unsafe { GetTickCount64() }.saturating_sub(SHOWN.with(Cell::get));
+                let left: Vec<u16> = clock(s.wait_ms, gone).encode_utf16().collect();
+                words(dc, s.small, s.look.faint, &left, strip, one_line | DT_RIGHT);
+                words(dc, s.title, s.look.text, &s.asked.0, s.asked.1, WRAP);
+                words(dc, s.body, s.look.soft, &s.at.0, s.at.1, WRAP);
+                if !s.out.0.is_empty() {
+                    let r = 6 * s.dpi / 96;
+                    rounded(dc, s.card, r, s.look.card, s.look.card_edge, s.look.top);
+                    words(dc, s.body, s.look.text, &s.out.0, s.out.1, WRAP);
+                }
+                // SAFETY: the picture goes to the window and is freed.
+                unsafe {
+                    if !s.round {
+                        let b = CreateSolidBrush(rgb(s.look.edge));
+                        FrameRect(dc, &at(0, 0, w, hh), b);
+                        let _ = DeleteObject(b.into());
+                    }
+                    let _ = BitBlt(screen, 0, 0, w, hh, Some(dc), 0, 0, SRCCOPY);
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(dc);
+                }
+            }
+        });
+    }
+
+    /// What Windows hands the box to draw one of its buttons with (`DRAWITEMSTRUCT`, as
+    /// `winuser.h` lays it out).
+    #[repr(C)]
+    struct DrawItem {
+        kind: u32,
+        id: u32,
+        item: u32,
+        action: u32,
+        state: u32,
+        window: HWND,
+        dc: HDC,
+        rc: RECT,
+        data: usize,
+    }
+
+    /// A button's face: Yes filled with the owner's accent colour, No plain; each a shade off
+    /// under the pointer and another while held down.
+    fn draw_button(d: &DrawItem) {
+        FACE.with(|f| {
+            let f = f.borrow();
+            let Some(s) = f.as_ref() else {
+                return;
+            };
+            let id = d.id as i32;
+            let (down, hot) = (d.state & 1 != 0, HOT.with(Cell::get) == id); // ODS_SELECTED
+            let l = &s.look;
+            let (face, edge, ink, word) = if id == IDYES {
+                let part = if down {
+                    204
+                } else if hot {
+                    230
+                } else {
+                    256
+                };
+                let c = mix(l.accent, l.bottom, part);
+                (c, c, l.on_accent, "Yes")
+            } else {
+                let c = if down {
+                    mix(l.plain, l.bottom, 128)
+                } else if hot {
+                    l.plain_hot
+                } else {
+                    l.plain
+                };
+                (c, l.plain_edge, l.text, "No")
+            };
+            rounded(d.dc, d.rc, 4 * s.dpi / 96, face, edge, l.bottom);
+            let word: Vec<u16> = word.encode_utf16().collect();
+            let middle = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+            words(d.dc, s.body, ink, &word, d.rc, middle);
+        });
+    }
+
+    /// The pointer came over button `id`: it is drawn so until the pointer leaves it.
+    fn hot(h: HWND, id: i32) {
+        if HOT.with(|x| x.replace(id)) != id {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
+            // SAFETY: this thread's own button.
+            unsafe {
+                let _ = TrackMouseEvent(&mut t);
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+    }
+
+    /// The pointer left button `id`.
+    fn cool(h: HWND, id: i32) {
+        if HOT.with(Cell::get) == id {
+            HOT.with(|x| x.set(0));
+        }
+        // SAFETY: this thread's own button.
+        let _ = unsafe { InvalidateRect(Some(h), None, false) };
     }
 
     fn armed() -> bool {
@@ -2025,6 +2535,8 @@ mod ask {
     unsafe extern "system" fn yes_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let mut answered = false;
         match m {
+            WM_MOUSEMOVE => hot(h, IDYES),
+            WM_MOUSELEAVE => cool(h, IDYES),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 PRESSED.with(|p| p.set(from_hardware() && armed()));
             }
@@ -2053,6 +2565,18 @@ mod ask {
         r
     }
 
+    /// The No button, drawn as under the pointer while it is. Every press is the button's own.
+    unsafe extern "system" fn no_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match m {
+            WM_MOUSEMOVE => hot(h, IDNO),
+            WM_MOUSELEAVE => cool(h, IDNO),
+            _ => {}
+        }
+        let old = NO_PROC.with(Cell::get);
+        // SAFETY: the button's own procedure, saved when it was subclassed.
+        unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(old), h, m, wp, lp) }
+    }
+
     unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match m {
             // a click never brings it to the front: the keyboard stays where the owner has it
@@ -2063,6 +2587,34 @@ mod ask {
                 if code == 0 && id == IDNO {
                     return end(h, IDNO);
                 }
+                return LRESULT(0);
+            }
+            // the box paints all of itself: nothing is erased first
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                paint(h);
+                return LRESULT(0);
+            }
+            WM_PRINTCLIENT => {
+                draw(HDC(wp.0 as *mut _));
+                return LRESULT(0);
+            }
+            WM_DRAWITEM => {
+                // SAFETY: Windows passes a button's drawing as this structure, alive for the
+                // length of the message.
+                if let Some(d) = unsafe { (lp.0 as *const DrawItem).as_ref() } {
+                    draw_button(d);
+                }
+                return LRESULT(1);
+            }
+            // it has no title bar: the owner moves it by any part that is not a button
+            WM_NCHITTEST => return LRESULT(HTCAPTION as isize),
+            WM_TIMER if wp.0 == TIMER_CLOCK => {
+                let strip = FACE.with(|f| f.borrow().as_ref().map(|s| head(s.dpi, s.size.0)));
+                // SAFETY: this thread's own window; the rectangle outlives the call.
+                let _ = unsafe {
+                    InvalidateRect(Some(h), strip.as_ref().map(|r| r as *const RECT), false)
+                };
                 return LRESULT(0);
             }
             WM_TIMER => return end(h, IDTIMEOUT),
@@ -2082,10 +2634,16 @@ mod ask {
     /// only by a real click on its Yes button. `wait_ms`: how long it waits; `arm_ms`: how long
     /// a click is not taken; `shown`: told the box's handle once it shows (the tests answer it
     /// from there). Returns [`IDYES`], [`IDNO`] or [`IDTIMEOUT`].
+    ///
+    /// It looks as Windows 11's own dialogs do, in the owner's theme ([`look`]): its name and
+    /// the time left, the question large, where it is asked about under it, what is about to
+    /// go out on a card ([`parts`]), and the two buttons on their own ground ([`paint`],
+    /// [`draw_button`]).
     pub(super) fn ask_box(text: &str, wait_ms: u32, arm_ms: u64, shown: &dyn Fn(HWND)) -> i32 {
         ANSWER.with(|a| a.set(IDNO));
         ARM.with(|a| a.set(arm_ms));
         PRESSED.with(|p| p.set(false));
+        HOT.with(|h| h.set(0));
         // SAFETY: a window, its children and a message loop owned by this thread; every
         // string outlives the call it is passed to.
         unsafe {
@@ -2093,74 +2651,86 @@ mod ask {
                 return IDNO;
             };
             let wc = WNDCLASSW {
+                style: CS_DROPSHADOW,
                 lpfnWndProc: Some(proc_),
                 hInstance: inst.into(),
                 lpszClassName: w!("ClippyAsk"),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
                 ..Default::default()
             };
             RegisterClassW(&wc);
-            let dpi = GetDpiForSystem() as i32;
+            let dpi = (GetDpiForSystem() as i32).max(96);
+            #[cfg(test)]
+            let dpi = TEST_FACE.with(Cell::get).map_or(dpi, |(_, d)| d);
             let px = |v: i32| v * dpi / 96;
             let (style, ex) = (
-                WS_POPUP | WS_CAPTION,
+                WS_POPUP | WS_CLIPCHILDREN,
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             );
-            let mut ncm = NONCLIENTMETRICSW {
-                cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-                ..Default::default()
-            };
-            let font = SystemParametersInfoW(
-                SPI_GETNONCLIENTMETRICS,
-                ncm.cbSize,
-                Some((&mut ncm as *mut NONCLIENTMETRICSW).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .ok()
-            .map(|_| CreateFontIndirectW(&ncm.lfMessageFont));
-            let words = crate::util::wide(text);
-            // the question's height in the box's font at its width (in 96-dpi units): the box
-            // grows to hold it, never below its first size, never past a screenful
-            let text_h = {
-                let dc = GetDC(None);
-                let old = font.map(|f| SelectObject(dc, f.into()));
-                let mut r = RECT {
-                    left: 0,
-                    top: 0,
-                    right: px(400),
-                    bottom: 0,
-                };
-                let mut chars = words[..words.len().saturating_sub(1)].to_vec();
-                DrawTextW(
-                    dc,
-                    &mut chars,
-                    &mut r,
-                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-                );
-                if let Some(o) = old {
-                    SelectObject(dc, o);
+            // the box grows to hold its question, the card never past 300 units: what goes out
+            // comes already cut to its start and end ([`super::post_question`])
+            let (asked, at, out) = parts(text);
+            let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+            let (asked, at, out) = (wide(asked), wide(at), wide(out));
+            let dc = GetDC(None);
+            let title = font(dc, "Segoe UI Variable Display", px(20), 600);
+            let body = font(dc, "Segoe UI Variable Text", px(14), 400);
+            let small = font(dc, "Segoe UI Variable Small", px(12), 400);
+            let fonts = [title, body, small];
+            let free = |fonts: [HFONT; 3]| {
+                for f in fonts {
+                    let _ = DeleteObject(f.into());
                 }
-                ReleaseDC(None, dc);
-                (r.bottom * 96 / dpi.max(1) + 4).clamp(116, 480)
             };
-            let buttons_y = 18 + text_h + 16;
-            let mut frame = RECT {
-                left: 0,
-                top: 0,
-                right: px(440),
-                bottom: px(buttons_y + 30 + 16),
+            let (left, inner) = (px(PAD), px(WIDTH - 2 * PAD));
+            let mut y = px(50);
+            let asked_r = RECT {
+                left,
+                top: y,
+                right: left + inner,
+                bottom: y + tall(dc, title, &asked, inner),
             };
-            let _ = AdjustWindowRectEx(&mut frame, style, false, ex);
-            let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
+            y = asked_r.bottom;
+            let at_h = tall(dc, body, &at, inner).min(px(120));
+            if at_h > 0 {
+                y += px(6);
+            }
+            let at_r = RECT {
+                left,
+                top: y,
+                right: left + inner,
+                bottom: y + at_h,
+            };
+            y = at_r.bottom;
+            let out_h = tall(dc, body, &out, inner - px(28)).min(px(300));
+            let (mut card, mut out_r) = (RECT::default(), RECT::default());
+            if out_h > 0 {
+                y += px(16);
+                card = RECT {
+                    left,
+                    top: y,
+                    right: left + inner,
+                    bottom: y + out_h + px(24),
+                };
+                out_r = RECT {
+                    left: card.left + px(14),
+                    top: card.top + px(12),
+                    right: card.right - px(14),
+                    bottom: card.bottom - px(12),
+                };
+                y = card.bottom;
+            }
+            ReleaseDC(None, dc);
+            let split = y + px(PAD);
+            let (w, h) = (px(WIDTH), split + px(PAD + 32 + PAD));
             // the middle of the screen the pointer is on
-            let mut at = POINT::default();
-            let _ = GetCursorPos(&mut at);
+            let mut pointer = POINT::default();
+            let _ = GetCursorPos(&mut pointer);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let _ = GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+            let _ = GetMonitorInfoW(MonitorFromPoint(pointer, MONITOR_DEFAULTTOPRIMARY), &mut mi);
             let work = mi.rcWork;
             let (x, y) = (
                 work.left + ((work.right - work.left) - w).max(0) / 2,
@@ -2180,62 +2750,89 @@ mod ask {
                 Some(inst.into()),
                 None,
             ) else {
-                if let Some(f) = font {
-                    let _ = DeleteObject(f.into());
-                }
+                free(fonts);
                 return IDNO;
             };
-            let child =
-                |cls: PCWSTR, text: PCWSTR, style: u32, r: (i32, i32, i32, i32), id: i32| {
-                    let c = CreateWindowExW(
-                        WINDOW_EX_STYLE(0),
-                        cls,
-                        text,
-                        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                        px(r.0),
-                        px(r.1),
-                        px(r.2),
-                        px(r.3),
-                        Some(main),
-                        Some(HMENU(id as usize as *mut _)),
-                        Some(inst.into()),
-                        None,
-                    )
-                    .ok();
-                    if let (Some(c), Some(f)) = (c, font) {
-                        SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
-                    }
-                    c
-                };
-            child(
-                w!("Static"),
-                PCWSTR(words.as_ptr()),
-                0x80,
-                (20, 18, 400, text_h),
-                0,
-            ); // SS_NOPREFIX
-            let yes = child(w!("Button"), w!("Yes"), 0, (218, buttons_y, 96, 30), IDYES);
-            child(w!("Button"), w!("No"), 0, (324, buttons_y, 96, 30), IDNO);
+            // Windows 11 rounds the corners and draws the edge and the shadow; an older
+            // Windows refuses, and the box draws a square edge of its own
+            let look = look();
+            let round = DwmSetWindowAttribute(
+                main,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+                4,
+            )
+            .is_ok();
+            if round {
+                let edge = rgb(look.edge);
+                let _ = DwmSetWindowAttribute(
+                    main,
+                    DWMWA_BORDER_COLOR,
+                    std::ptr::from_ref(&edge).cast(),
+                    4,
+                );
+            }
+            FACE.with(|f| {
+                *f.borrow_mut() = Some(Face {
+                    look,
+                    dpi,
+                    title,
+                    body,
+                    small,
+                    asked: (asked, asked_r),
+                    at: (at, at_r),
+                    out: (out, out_r),
+                    card,
+                    split,
+                    size: (w, h),
+                    wait_ms,
+                    round,
+                })
+            });
+            // Yes and No share the width, as the buttons of Windows' own dialogs do
+            let button_w = (inner - px(8)) / 2;
+            let button = |text: PCWSTR, x: i32, id: i32| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("Button"),
+                    text,
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    x,
+                    split + px(PAD),
+                    button_w,
+                    px(32),
+                    Some(main),
+                    Some(HMENU(id as usize as *mut _)),
+                    Some(inst.into()),
+                    None,
+                )
+                .ok()
+            };
+            let yes = button(w!("Yes"), left, IDYES);
+            let no = button(w!("No"), left + inner - button_w, IDNO);
             let Some(yes) = yes else {
                 let _ = DestroyWindow(main);
-                if let Some(f) = font {
-                    let _ = DeleteObject(f.into());
-                }
+                FACE.with(|f| *f.borrow_mut() = None);
+                free(fonts);
                 return IDNO;
             };
             YES_PROC.with(|p| p.set(GetWindowLongPtrW(yes, GWLP_WNDPROC)));
             SetWindowLongPtrW(yes, GWLP_WNDPROC, yes_proc as *const () as isize);
+            if let Some(no) = no {
+                NO_PROC.with(|p| p.set(GetWindowLongPtrW(no, GWLP_WNDPROC)));
+                SetWindowLongPtrW(no, GWLP_WNDPROC, no_proc as *const () as isize);
+            }
             SHOWN.with(|s| s.set(GetTickCount64()));
-            SetTimer(Some(main), 1, wait_ms, None);
+            SetTimer(Some(main), TIMER_END, wait_ms, None);
+            SetTimer(Some(main), TIMER_CLOCK, 1000, None);
             let _ = ShowWindow(main, SW_SHOWNOACTIVATE);
             shown(main);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 DispatchMessageW(&msg);
             }
-            if let Some(f) = font {
-                let _ = DeleteObject(f.into());
-            }
+            FACE.with(|f| *f.borrow_mut() = None);
+            free(fonts);
         }
         ANSWER.with(Cell::get)
     }
@@ -3932,5 +4529,164 @@ mod tests {
         }
         assert_eq!(run(programmatic_yes_then_no), ask::IDNO);
         assert_eq!(run(close), ask::IDNO);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_box_lays_a_question_out_by_its_paragraphs() {
+        // a purchase: what is asked, then the page and the site
+        let q = question("Buy now", "Checkout - Google Chrome", Some("shop.example"));
+        assert_eq!(
+            ask::parts(&q),
+            (
+                "Press \u{201C}Buy now\u{201D}?",
+                "Checkout\nshop.example",
+                ""
+            )
+        );
+        // a post: the text about to go out is the third part, its own paragraphs kept
+        let q = post_question("Post", "Home / X", Some("x.com"), "one\n\ntwo", &[]);
+        let (asked, at, out) = ask::parts(&q);
+        assert_eq!(asked, "Post this as you on x.com?");
+        assert_eq!(at, "\"Post\" - Home / X");
+        assert_eq!(out, "\"one two\"");
+        assert_eq!(ask::parts("Only this?"), ("Only this?", "", ""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_box_counts_down_and_picks_readable_words() {
+        assert_eq!(ask::clock(90_000, 0), "Closes in 90 s");
+        assert_eq!(ask::clock(90_000, 1), "Closes in 90 s");
+        assert_eq!(ask::clock(90_000, 89_001), "Closes in 1 s");
+        assert_eq!(ask::clock(90_000, 95_000), "Closes in 0 s");
+        // black words on a light accent, white on a dark one
+        assert!(ask::bright(0x60CDFF) && ask::bright(0xFFFFFF));
+        assert!(!ask::bright(0x005FB8) && !ask::bright(0x000000));
+        assert_eq!(ask::mix(0xFFFFFF, 0x000000, 256), 0xFFFFFF);
+        assert_eq!(ask::mix(0xFFFFFF, 0x000000, 0), 0x000000);
+        assert_eq!(ask::mix(0xFF0000, 0x0000FF, 128), 0x7F007F);
+    }
+
+    /// Pictures of the box, for looking at a change to it: with `CLIPPY_ASK_SHOTS` set to a
+    /// folder, each kind of question is shown on a desktop of the test's own (nothing on the
+    /// owner's screen) and saved there as a PNG. Without it, nothing is done.
+    #[cfg(windows)]
+    #[test]
+    fn the_box_as_pictures() {
+        let Some(folder) = std::env::var_os("CLIPPY_ASK_SHOTS") else {
+            return;
+        };
+        let folder = std::path::PathBuf::from(folder);
+        let long = "Computer-use agents take over your mouse and screen.\n\nSo I built clippy: your AI agent gets its own hidden Windows desktop. It opens real apps and browsers there, reads them as text and clicks with no pointer. You keep working.\n\nhttps://github.com/Wrumple/clippy";
+        let file = Upload {
+            name: "demo.gif".into(),
+            size: 514_921,
+            folder: r"C:\Users\you\clippy\assets".into(),
+        };
+        let shots = [
+            (
+                "spend",
+                question(
+                    "Place your order",
+                    "Checkout - Google Chrome",
+                    Some("shop.example"),
+                ),
+            ),
+            (
+                "post",
+                post_question("Post", "Home / X", Some("x.com"), long, &[]),
+            ),
+            (
+                "upload",
+                upload_question(std::slice::from_ref(&file), Some("x.com")),
+            ),
+            (
+                "lend",
+                crate::grant::question("Microsoft Edge", "Inbox - Mail - Microsoft Edge"),
+            ),
+        ];
+        // each question in the PC's own theme and scale, then one in the other theme and one
+        // at 150%
+        let own = shots.iter().map(|(n, t)| (n.to_string(), t.clone(), None));
+        let post = &shots[1].1;
+        let more = [
+            ("post-light".to_string(), post.clone(), Some((true, 96))),
+            ("post-dark".to_string(), post.clone(), Some((false, 96))),
+            (
+                "post-dark-150".to_string(),
+                post.clone(),
+                Some((false, 144)),
+            ),
+            (
+                "post-light-150".to_string(),
+                post.clone(),
+                Some((true, 144)),
+            ),
+        ];
+        // with CLIPPY_ASK_SHOTS_REAL set too, one more is shown on the owner's own screen for
+        // a moment and copied from it: the corners and the shadow are Windows' to draw
+        let real = std::env::var_os("CLIPPY_ASK_SHOTS_REAL")
+            .map(|_| ("post-real".to_string(), post.clone(), None));
+        for (name, text, face) in own.chain(more).chain(real).collect::<Vec<_>>() {
+            let to = folder.join(format!("ask-{name}.png"));
+            let on_screen = name == "post-real";
+            std::thread::spawn(move || {
+                let d = (!on_screen).then(|| {
+                    let d = crate::desktop::Desk::create("clippy-ask-shots").unwrap();
+                    d.enter().unwrap();
+                    d
+                });
+                ask::TEST_FACE.with(|f| f.set(face));
+                ask::ask_box(&text, 90_000, 0, &|h| {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::Graphics::Gdi::UpdateWindow;
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+                    let frame = crate::capture::window_rect(h).unwrap();
+                    // SAFETY: a window of this test and its two buttons, painted before they
+                    // are pictured.
+                    unsafe {
+                        use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
+                        let _ = UpdateWindow(h);
+                        for id in [ask::IDYES, ask::IDNO] {
+                            if let Ok(b) = GetDlgItem(Some(h), id) {
+                                let _ = UpdateWindow(b);
+                            }
+                        }
+                    }
+                    let img = if on_screen {
+                        // Windows fades a new window in
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        let around = crate::util::Rect::new(
+                            frame.l - 48,
+                            frame.t - 48,
+                            frame.r + 48,
+                            frame.b + 48,
+                        );
+                        crate::capture::grab_screen(around).unwrap()
+                    } else {
+                        // a window on a desktop this new is sometimes pictured black at first
+                        let mut img = crate::capture::grab_window(h, frame).unwrap();
+                        for _ in 0..20 {
+                            if !img.black() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            img = crate::capture::grab_window(h, frame).unwrap();
+                        }
+                        img
+                    };
+                    let png = crate::capture::encode(&img, crate::capture::Format::Png).unwrap();
+                    std::fs::write(&to, png).unwrap();
+                    // SAFETY: a message to a window of this test.
+                    unsafe {
+                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                });
+                drop(d);
+            })
+            .join()
+            .unwrap();
+        }
     }
 }

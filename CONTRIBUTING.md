@@ -15,6 +15,11 @@ Tests that need a window open it on a private desktop: running them shows nothin
 and never moves your pointer. Some of them also watch for injected keys and clicks, so a program
 that sends its own while they run (PowerToys, AutoHotkey) fails one: run it again.
 
+To look at the Yes / No box after a change to it, set `CLIPPY_ASK_SHOTS` to a folder and run
+`cargo test the_box_as_pictures`. It saves a PNG of each question in both themes, drawn on a
+private desktop. With `CLIPPY_ASK_SHOTS_REAL` set too, one more is copied from your own screen,
+where the box then shows for half a second: Windows draws its corners and shadow only there.
+
 ## Layout
 
 | Path | What |
