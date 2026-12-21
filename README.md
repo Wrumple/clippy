@@ -16,7 +16,7 @@ and 11.
 </p>
 
 On the left is the agent's chat. On the right is the window it is driving, which sits on a hidden
-desktop and never shows up on your screen. [The full one-minute video](assets/demo.mp4) has Claude
+desktop and never shows up on your screen. [The full video](assets/demo.mp4) has Claude
 Code, Codex and Antigravity each doing a job this way.
 
 ## Install
