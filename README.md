@@ -1,35 +1,25 @@
-<p align="center">
-  <img src="assets/hero.webp" alt="clippy. Your AI agent gets its own Windows desktop. You keep yours.">
-</p>
+# clippy
+
+[![CI](https://github.com/Wrumple/clippy/actions/workflows/ci.yml/badge.svg)](https://github.com/Wrumple/clippy/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Wrumple/clippy)](https://github.com/Wrumple/clippy/releases/latest)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+clippy gives your coding agent its own Windows desktop. The agent opens real apps and websites
+there, reads them as text and clicks without a mouse. Your screen, pointer and keyboard stay yours.
+
+It is an MCP server and a command line tool in one 3 MB Rust exe (plus a small helper DLL). It
+works with Claude Code, Codex, Cursor, Antigravity and anything else that speaks MCP. Windows 10
+and 11.
 
 <p align="center">
-  <a href="https://github.com/Wrumple/clippy/releases/latest"><img src="https://img.shields.io/github/v/release/Wrumple/clippy?style=flat-square&label=release&labelColor=0d1420&color=5eead4" alt="Latest release"></a>
-  <a href="https://github.com/Wrumple/clippy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Wrumple/clippy/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0d1420" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5eead4?style=flat-square&labelColor=0d1420" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-60a5fa?style=flat-square&labelColor=0d1420" alt="Windows 10 and 11">
-  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-server%20%2B%20CLI-b6c2d6?style=flat-square&labelColor=0d1420" alt="Model Context Protocol server and command line"></a>
+  <img src="assets/demo.webp" width="860" alt="Three agents in turn, Claude Code, Codex and Antigravity. On the left the agent's chat calls clippy. On the right is the window it drives on the hidden desktop: GitHub in a browser, a small Todo app getting a task added and ticked, Wikipedia being searched.">
 </p>
 
-<p align="center">
-  An <a href="https://modelcontextprotocol.io">MCP</a> server that lets <b>Claude Code, Codex, Cursor</b> and other agents
-  open, read and drive real Windows apps and browsers on a <b>hidden desktop</b>.<br>
-  Your screen, pointer and keyboard stay yours. One 3.1 MB Rust program. No account, no cloud, no telemetry.
-</p>
+On the left is the agent's chat. On the right is the window it is driving, which sits on a hidden
+desktop and never shows up on your screen. [The full one-minute video](assets/demo.mp4) has Claude
+Code, Codex and Antigravity each doing a job this way.
 
-<p align="center">
-  <a href="#quick-start"><b>Quick start</b></a> ·
-  <a href="#what-you-can-ask-for"><b>Examples</b></a> ·
-  <a href="#tools"><b>Tools</b></a> ·
-  <a href="#posting-mail-and-your-own-browser"><b>Posting and mail</b></a> ·
-  <a href="#safety-what-it-does-and-where-it-stops"><b>Safety</b></a> ·
-  <a href="#faq"><b>FAQ</b></a>
-</p>
-
-<p align="center">
-  <img src="assets/demo.gif" width="860" alt="A terminal runs clippy commands: launch Character Map on a hidden desktop, read its controls as text, select a font and toggle a checkbox by ref, take a marked picture, stop the app. The app never appears on the user's screen.">
-</p>
-
-## Quick start
+## Install
 
 In PowerShell:
 
@@ -38,129 +28,51 @@ irm https://raw.githubusercontent.com/Wrumple/clippy/main/install.ps1 | iex
 ```
 
 This downloads the latest release, checks its checksum and registers clippy with Claude Code and
-Codex ([what the script does](install.ps1), [other ways to install](#install)). Then open a new
-terminal, start your agent and ask:
+Codex. [Read the script](install.ps1) first if you like, or [install by hand](#install-by-hand).
+Then open a new terminal, start your agent and ask:
 
-> Use clippy to open Character Map, switch the font to Wingdings and tell me what the first
-> character looks like.
+> use clippy to open Character Map, switch the font to Wingdings and tell me what the first
+> character looks like
 
 Nothing appears on your screen. The agent answers anyway.
 
-## Why clippy
+## Why not just screenshots
 
-Most desktop tools for agents take a screenshot, guess a pixel and move your mouse. That is slow,
-costs a lot of tokens, breaks when a window is covered, and you cannot use your PC meanwhile.
+Most tools that give an agent a desktop take a screenshot, guess a pixel and move your mouse.
+That is slow and costs a lot of tokens. It breaks when a window is covered. And you cannot use
+your PC while it runs.
 
-<table>
-<tr>
-<td width="50%" valign="top">
-<img src="assets/icons/hidden.svg" width="44" alt=""><br>
-<b>Out of your way</b><br>
-Apps run on a hidden desktop. Your pointer and keyboard are never used. Your screen shows only
-what needs you: a Yes / No box, or a site that wants you to sign in.
-</td>
-<td width="50%" valign="top">
-<img src="assets/icons/text.svg" width="44" alt=""><br>
-<b>Text first</b><br>
-A window is read as its accessibility tree: names, values and a ref for every control. A whole
-dialog costs a few hundred tokens. Pictures and OCR are there when the look matters.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<img src="assets/icons/act.svg" width="44" alt=""><br>
-<b>Acts without the pointer</b><br>
-<code>act</code> presses, types, toggles, selects and scrolls through UI Automation. It works on
-covered and minimized windows and answers in milliseconds.
-</td>
-<td width="50%" valign="top">
-<img src="assets/icons/apps.svg" width="44" alt=""><br>
-<b>Any app</b><br>
-Win32, WinForms, WPF, WinUI, Electron and browsers are read as controls. Apps that draw
-everything themselves, such as games and canvases, are read with OCR and pictures.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<img src="assets/icons/web.svg" width="44" alt=""><br>
-<b>Any browser, read as text</b><br>
-<code>web</code> drives a real browser of clippy's own: Edge, Chrome, Brave, Firefox or whichever
-you have. Pages come back as text with refs to click and fill. You sign in yourself, once.
-</td>
-<td width="50%" valign="top">
-<img src="assets/icons/asks.svg" width="44" alt=""><br>
-<b>Asks before spending or posting</b><br>
-A press that buys, posts, sends or uploads puts a Yes / No box on your screen first, with what
-is about to go out. Only your own click answers Yes.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<img src="assets/icons/private.svg" width="44" alt=""><br>
-<b>Private stays private</b><br>
-Password managers, a browser on your own profile and apps you list as private are never read,
-and are blacked out of every picture and recording. Password fields are never read.
-</td>
-<td width="50%" valign="top">
-<img src="assets/icons/small.svg" width="44" alt=""><br>
-<b>Small</b><br>
-One 3.1 MB exe and one helper DLL. About 2 MB of memory while idle. No runtime to install, no
-account, nothing sent anywhere.
-</td>
-</tr>
-</table>
+clippy works another way:
 
-## What you can ask for
+- Apps run on a hidden desktop, a second Windows desktop that is never drawn. Your pointer and
+  keyboard are not used.
+- A window is read as text: its accessibility tree, with a name, a value and a ref for every
+  control. A whole dialog costs a few hundred tokens.
+- `act` presses, types, toggles and scrolls through UI Automation, so it works on covered and
+  minimized windows.
+- Apps that draw everything themselves (games, canvases) are read with OCR and screenshots.
+- `web` drives a real browser with a profile of its own: Edge, Chrome, Brave, Firefox or
+  whichever you have. Pages come back as text with refs to click and fill. You sign in to a site
+  yourself, once.
+- Before it buys, posts, sends or uploads anything, a Yes / No box on your screen shows what is
+  about to go out. Only your own click answers Yes.
+- Password managers, a browser on your own profile, password fields and apps you list as private
+  are never read, and are blacked out of every picture and recording.
 
-<table>
-<tr>
-<td width="50%" valign="top">
-<b>Test the app it just built</b><br>
-<i>"Run the build, open Settings and check that Save stays disabled until a name is typed. Show me a screenshot."</i>
-</td>
-<td width="50%" valign="top">
-<b>Drive apps that have no API</b><br>
-<i>"Click through the installer with the defaults and tell me where it stops."</i>
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<b>Shop the web like a person</b><br>
-<i>"Find three 1 TB NVMe drives under $80 and put the best one in the cart."</i> It stops for your Yes before anything is bought.
-</td>
-<td width="50%" valign="top">
-<b>Post and read mail</b><br>
-<i>"Post this clip to TikTok and YouTube Shorts with the caption 'First flight'."</i> You see the post and say Yes first.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<b>Show you what it did</b><br>
-<i>"Record ten seconds of the new loading animation so I can look at it."</i>
-</td>
-<td width="50%" valign="top">
-<b>Look at the machine</b><br>
-<i>"What is using all my memory? Is anything stuck?"</i>
-</td>
-</tr>
-</table>
+It is not a sandbox. More on that under [Safety](#safety-what-it-does-and-where-it-stops).
 
-## How it compares
+## Things to ask it
 
-| | **clippy** | Screenshot-and-click tools | Browser-only tools |
-|---|---|---|---|
-| Works with desktop apps | **Yes** | Yes | No |
-| Your mouse and keyboard stay free | **Yes** | No | Yes |
-| How a window is read | **Text with refs; pictures when asked** | A picture at every step | Page text |
-| Covered or minimized windows | **Work** | Do not | Not applicable |
-| Private windows kept from the model | **Yes** | Whatever is on screen is sent | Not applicable |
-| Asks you before a purchase or a post | **Yes** | Varies | Varies |
-| Browsers | **Any on the PC: Edge, Chrome, Brave, Firefox and others** | Whatever is on screen | Usually one |
-| Runs on | **Windows** | Varies | Anywhere |
+- "Run the build, open Settings and check that Save stays disabled until a name is typed."
+- "Click through the installer with the defaults and tell me where it stops."
+- "Find three 1 TB NVMe drives under $80 and put the best one in the cart." It stops for your Yes
+  before anything is bought.
+- "Post this clip to TikTok and YouTube Shorts with the caption 'First flight'." You see the post
+  and say Yes first.
+- "Record ten seconds of the new loading animation so I can look at it."
+- "What is using all my memory?"
 
-## Install
-
-**The one-liner** (above) is the short way. By hand:
+## Install by hand
 
 1. Download the zip from [Releases](https://github.com/Wrumple/clippy/releases/latest) and unpack
    it anywhere. Or build it: `git clone https://github.com/Wrumple/clippy`, then
