@@ -314,6 +314,14 @@ pub(crate) fn close_handed(pid: u32, born: u64) {
     }
 }
 
+/// The sign-in's browser gone: what is left of it is given [`crate::signin::CLOSE_WAIT`] to
+/// write its cookies and go by itself, then ended.
+pub(crate) fn end_handed(pid: u32, born: u64) {
+    if private::created(pid) == born {
+        end_browser_in(&[(pid, born)], &private::scan(), crate::signin::CLOSE_WAIT);
+    }
+}
+
 /// Where the page of the sign-in window `h` stands, and its address: all that is taken from it
 /// (what the owner types there is never read: a password box says nothing, and no other
 /// box's text leaves this function). None while it shows no page.
@@ -2868,8 +2876,9 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         step("sign-in", 30);
         let ticket = crate::signin::ticket().unwrap();
         crate::desktop::on_desktop(OWNER, || close_handed(ticket.pid, ticket.born));
-        let t = ok(&mut ctx, json!({"action": "signed_in", "wait_ms": 20000}));
+        let t = ok(&mut ctx, json!({"action": "signed_in", "wait_ms": 60000}));
         assert!(t.contains("did not see it signed in"), "{t}");
+        assert!(browser_pids().is_empty(), "nothing of it is left");
     }
 
     #[test]

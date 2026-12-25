@@ -201,6 +201,9 @@ impl Progress {
     }
 }
 
+/// How long there is no window of the browser's before the owner is taken to have closed it (a
+/// site may close one and open the next).
+const GONE: Duration = Duration::from_millis(1500);
 /// How long the owner is in the window before it stops coming up above the others.
 const BEEN_IN: Duration = Duration::from_millis(2500);
 
@@ -621,23 +624,29 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
 
     // the looks at the page run beside the frame: one can take a second, and the frame follows
     // the window meanwhile
-    let (tx, rx) = std::sync::mpsc::channel::<(Option<(String, Step)>, bool)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(Option<(String, Step)>, usize)>();
     let (pid, born) = (t.pid, t.born);
     let main = browser.0 as isize;
     let looks = on(desktop, move || {
-        let Ok(u) = crate::uia::Uia::new() else {
-            return;
-        };
+        let mut u: Option<crate::uia::Uia> = None;
         loop {
             let ws = crate::web::handed_windows(pid, born);
+            // (let go of once no window is left: a browser stays up while its elements are held)
+            if ws.is_empty() {
+                u = None;
+            } else if u.is_none() {
+                u = crate::uia::Uia::new().ok();
+            }
             // the first window may have gone (a site that opens its page in a new one)
             let at = if ws.contains(&main) {
                 Some(main)
             } else {
                 ws.first().copied()
             };
-            let seen = at.and_then(|h| crate::web::stands(&u, HWND(h as *mut _)));
-            if tx.send((seen, ws.len() <= 1)).is_err() {
+            let seen = at
+                .zip(u.as_ref())
+                .and_then(|(h, u)| crate::web::stands(u, HWND(h as *mut _)));
+            if tx.send((seen, ws.len())).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(700));
@@ -648,6 +657,7 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
     let mut laid = None;
     let mut last = (None, Verdict::Wait);
     let mut closing: Option<Instant> = None;
+    let mut gone: Option<Instant> = None;
     let mut been_in = false;
     let mut in_since: Option<Instant> = None;
     let mut front = 0;
@@ -700,13 +710,18 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
             }
             front = now;
         }
-        while let Ok((seen, alone)) = rx.try_recv() {
+        while let Ok((seen, windows)) = rx.try_recv() {
+            if windows == 0 {
+                gone.get_or_insert(Instant::now());
+            } else {
+                gone = None;
+            }
             if closing.is_some() {
                 continue;
             }
             let step = seen.as_ref().map(|(_, s)| *s);
             let on_site = seen.as_ref().is_some_and(|(u, _)| same_site(u, &t.url));
-            let v = progress.look(step, on_site, alone, Instant::now());
+            let v = progress.look(step, on_site, windows <= 1, Instant::now());
             if let Some(s) = step
                 && t.step != s.word()
             {
@@ -721,17 +736,16 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
                 closing = Some(Instant::now());
             }
         }
+        // the owner closed it: the window is what they see, its process may stay up long after
+        if gone.is_some_and(|g| g.elapsed() > GONE) {
+            break;
+        }
         // the owner reads "Signed in" for a moment, then the window goes as if they closed it
         if let Some(c) = closing
             && c.elapsed() > Duration::from_millis(1200)
         {
             crate::web::close_handed(t.pid, t.born);
             t.state = "signed-in".into();
-            let until = Instant::now() + CLOSE_WAIT;
-            while alive(&t) && Instant::now() < until {
-                lay(frame, at, &mut laid);
-                std::thread::sleep(Duration::from_millis(50));
-            }
             break;
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -739,6 +753,10 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
     drop(rx);
     // SAFETY: this thread's own window.
     let _ = unsafe { DestroyWindow(frame) };
+    let _ = looks.join();
+    // its cookies are written as it goes: one still up after that is ended, or the next `open`
+    // would meet a browser with no window
+    crate::web::end_handed(t.pid, t.born);
     if t.state == "waiting" {
         // the owner closed it: signed in if the site had shown itself after their sign-in
         let done = last.0 == Some(Step::In) && progress.saw;
@@ -748,7 +766,6 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
     if ticket_file().is_some_and(|f| f.exists()) {
         keep(&t)?;
     }
-    let _ = looks.join();
     Ok(())
 }
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- When you close the sign-in window yourself, the agent is told at once. On a slow PC the browser's
+  process can stay up long after its window: clippy waited for the process, and the next page the
+  agent opened could be refused.
+
 ## 0.4.0
 
 A site you are asked to sign in to takes one sign-in, in a window you can't mistake for your own.
