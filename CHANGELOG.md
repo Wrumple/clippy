@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.0
+
+A site you are asked to sign in to takes one sign-in, in a window you can't mistake for your own.
+
+### Added
+
+- The sign-in window has a teal frame that says "Sign in to linkedin.com for Clippy", no tabs and
+  no address bar, and comes up on top of your windows without taking the keyboard.
+- clippy sees when you are signed in and closes the window by itself. `web action=signed_in` waits
+  for that and tells the agent, also from a shell in the background.
+- `window action=restore` shows the minimized window of a browser you lent. Your keyboard stays
+  where it is.
+
+### Fixed
+
+- `web window=...` works on a browser you lent. Every such call was sent to the hidden desktop and
+  refused, whatever it said.
+- An agent told "I'm signed in" no longer takes the window away while it still shows the sign-in
+  form: it is told that the sign-in was made in another browser.
+- A sign-in made a moment ago is no longer lost: the browser gets 20 s to write it before it is
+  ended, up from 4 s.
+- LinkedIn's "Join LinkedIn" page, and others like it, are known as a sign-in step.
+- Putting the browser on your screen no longer waits 4 s first.
+
+### Changed
+
+- Agents are told to use clippy's own browser for a site that needs your account, and your own
+  browser last.
+
 ## 0.3.0
 
 Faster answers, and a client can be given only some tools.

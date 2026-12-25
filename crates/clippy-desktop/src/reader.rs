@@ -887,13 +887,21 @@ pub fn sign_in_url(url: &str) -> bool {
         || path.split('/').any(|seg| {
             matches!(
                 seg,
-                "signin" | "sign-in" | "sign_in" | "login" | "log-in" | "login.php"
+                "signin"
+                    | "sign-in"
+                    | "sign_in"
+                    | "login"
+                    | "log-in"
+                    | "login.php"
+                    | "authwall"
+                    | "signup"
+                    | "sign-up"
             )
         })
 }
 
 /// Whether the top of a page is a sign-in form: a line that starts "Log in" / "Sign in" (or
-/// "Log into ...") among its first twelve and a password box (pure).
+/// "Log into ...", "Join ...", "Sign up") among its first twelve and a password box (pure).
 pub fn sign_in_form(plain: &str) -> bool {
     let lines: Vec<String> = plain
         .lines()
@@ -901,14 +909,155 @@ pub fn sign_in_form(plain: &str) -> bool {
         .map(|l| l.trim_start_matches(['#', ' ', '-', '[']).to_lowercase())
         .collect();
     let heads = lines.iter().take(12).any(|l| {
-        ["log in", "log into", "login", "sign in", "sign into"]
-            .iter()
-            .any(|w| l.starts_with(w) && !l.contains("]("))
+        [
+            "log in",
+            "log into",
+            "login",
+            "sign in",
+            "sign into",
+            "sign up",
+            "join ",
+            "create your account",
+            "create an account",
+            "welcome back",
+        ]
+        .iter()
+        .any(|w| l.starts_with(w) && !l.contains("]("))
     });
     heads
         && lines
             .iter()
             .any(|l| l.starts_with("password:") || l.starts_with("edit: password"))
+}
+
+/// Where a page stands on the way to being signed in to its site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The site's sign-in form, or its wall.
+    SignIn,
+    /// A code, an approval on a phone, a second step.
+    Code,
+    /// A check that a person is there.
+    Check,
+    /// A page of the site that still offers "Sign in": nobody is signed in there.
+    SignedOut,
+    /// A page of the site that asks for none of these.
+    In,
+}
+
+impl Step {
+    /// As the sign-in ticket keeps it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Step::SignIn => "sign-in",
+            Step::Code => "code",
+            Step::Check => "check",
+            Step::SignedOut => "signed-out",
+            Step::In => "in",
+        }
+    }
+
+    pub fn of_word(w: &str) -> Option<Step> {
+        [
+            Step::SignIn,
+            Step::Code,
+            Step::Check,
+            Step::SignedOut,
+            Step::In,
+        ]
+        .into_iter()
+        .find(|s| s.word() == w)
+    }
+}
+
+/// Whether an address is a site's second step: a code, an approval, a "confirm it is you".
+fn code_url(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    let path = u.split_once("://").map_or(u.as_str(), |(_, r)| r);
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    path.split('/').skip(1).any(|seg| {
+        matches!(
+            seg,
+            "checkpoint" | "challenge" | "challenges" | "mfa" | "2fa" | "otp" | "two_factor"
+        ) || [
+            "two-step",
+            "two_step",
+            "two-factor",
+            "verify-",
+            "verification",
+        ]
+        .iter()
+        .any(|w| seg.starts_with(w))
+    })
+}
+
+/// The words in a page's `[...]` controls, their kind ("button: ") left out.
+fn controls(line: &str) -> impl Iterator<Item = &str> {
+    line.split('[').skip(1).filter_map(|p| {
+        let name = p.split(']').next()?;
+        Some(name.split_once(": ").map_or(name, |(_, n)| n).trim())
+    })
+}
+
+/// Where a page stands ([`Step`]; pure): `short` its lines as a read shows them, `whole` with
+/// the site's menus in full (its Sign in button is up there).
+pub fn step(url: &str, short: &[String], whole: &[String]) -> Step {
+    let top = short
+        .iter()
+        .take(60)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if code_url(url) {
+        return Step::Code;
+    }
+    if sign_in_url(url) || sign_in_form(&top) {
+        return Step::SignIn;
+    }
+    // (words of a check in a long page are somebody's post about one)
+    if short.len() < 40 {
+        let code = whole.iter().any(|l| {
+            let l = l.to_lowercase();
+            l.contains("[edit:")
+                && [
+                    "verification code",
+                    "security code",
+                    "authentication code",
+                    "one-time",
+                    "6-digit",
+                    "enter code",
+                    "enter the code",
+                ]
+                .iter()
+                .any(|w| l.contains(w))
+        });
+        if code {
+            return Step::Code;
+        }
+        match human_check(&top) {
+            Some(w) if w.contains("sign-in") => return Step::SignIn,
+            Some(_) => return Step::Check,
+            None => {}
+        }
+    }
+    let out = whole.iter().flat_map(|l| controls(l)).any(|n| {
+        [
+            "sign in",
+            "log in",
+            "login",
+            "signin",
+            "join now",
+            "sign in / register",
+            "anmelden",
+            "se connecter",
+            "iniciar sesi\u{f3}n",
+            "accedi",
+            "entrar",
+            "inloggen",
+        ]
+        .contains(&n.to_lowercase().as_str())
+    });
+    if out { Step::SignedOut } else { Step::In }
 }
 
 #[cfg(test)]
@@ -1318,6 +1467,81 @@ mod tests {
         assert!(!sign_in_form(
             "## How to pick a password\nA long one is best"
         ));
+    }
+
+    #[test]
+    fn a_page_says_where_a_sign_in_stands() {
+        let at = |url: &str, page: &str| {
+            let l: Vec<String> = page.lines().map(str::to_string).collect();
+            step(url, &l, &l)
+        };
+        // LinkedIn's wall, its form, its second step, and the feed after them
+        assert_eq!(
+            at(
+                "https://www.linkedin.com/authwall?trk=gf",
+                "# Join LinkedIn\n[edit: Email] Email\n[password: Password (6+ characters)]"
+            ),
+            Step::SignIn
+        );
+        // the same wall at an address that says nothing
+        assert_eq!(
+            at(
+                "https://www.linkedin.com/in/someone",
+                "[Skip to main content]\n# Join LinkedIn\n[edit: Email]\n[password: Password (6+ characters)]"
+            ),
+            Step::SignIn
+        );
+        assert_eq!(
+            at(
+                "https://www.linkedin.com/checkpoint/challenge/AgF",
+                "# Check your phone"
+            ),
+            Step::Code
+        );
+        assert_eq!(
+            at(
+                "https://shop.example/account",
+                "# Enter the code\n[edit: Verification code]\n[button: Continue]"
+            ),
+            Step::Code
+        );
+        assert_eq!(
+            at(
+                "https://www.linkedin.com/feed/",
+                "[Home]\n[button: Me]\n[button: Start a post]"
+            ),
+            Step::In
+        );
+        // signed out on a page anyone may read: YouTube's home
+        assert_eq!(
+            at(
+                "https://www.youtube.com/",
+                "[edit: Search]\n[Sign in]\n## Trending"
+            ),
+            Step::SignedOut
+        );
+        assert_eq!(
+            at(
+                "https://shop.example/",
+                "Enter the characters you see below"
+            ),
+            Step::Check
+        );
+        // a post about signing in, on a page signed in to
+        let feed = format!(
+            "{}How I stopped every captcha\nSign in to win",
+            "[Like]\n".repeat(50)
+        );
+        assert_eq!(at("https://www.linkedin.com/feed/", &feed), Step::In);
+        for s in [
+            Step::SignIn,
+            Step::Code,
+            Step::Check,
+            Step::SignedOut,
+            Step::In,
+        ] {
+            assert_eq!(Step::of_word(s.word()), Some(s));
+        }
     }
 
     #[test]

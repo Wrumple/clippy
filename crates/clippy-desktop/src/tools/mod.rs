@@ -451,6 +451,12 @@ fn desk_words(key: &str) -> String {
     }
 }
 
+/// This crate's tests lend a browser of their own on a private desktop, named in the call.
+#[cfg(windows)]
+fn named_test_desktop(want: &Option<String>) -> bool {
+    cfg!(test) && want.as_deref().is_some_and(|w| w.starts_with("clippy-"))
+}
+
 /// Where a call goes: its tool checked, its arguments checked against the tool's schema, its
 /// `desktop` read (and taken out). A ref names the desktop it was made on: a call that names
 /// no desktop goes there, one that names another is refused.
@@ -553,6 +559,17 @@ pub fn route(ctx: &Ctx, name: &str, args: &mut Value) -> Result<Lane, Res> {
     let target = match target {
         Target::Hidden(_) if want.is_none() && ctx.desk.is_none() && ghost_window() => {
             Target::Ghost
+        }
+        // `web window=` is the owner's own browser, lent: on their desktop, said or not (as
+        // built the call went to the hidden desktop whatever it said, and was told there to
+        // add the desktop=real it had)
+        _ if name == "web"
+            && ctx.desk.is_none()
+            && args.get("window").is_some_and(|w| !w.is_null())
+            && !matches!(target, Target::Session)
+            && !named_test_desktop(&want) =>
+        {
+            Target::Real
         }
         // clippy's browser lives on the hidden desktop whatever the "Headless apps" switch
         // says: only its `owner` action ever shows it, and that names the owner's desktop
@@ -873,6 +890,26 @@ mod tests {
 
     /// A desktop name that names no desktop is an error listing what exists: no new empty
     /// desktop is made for it (only launch makes one).
+    /// `web window=` goes to the owner's desktop, where the lent browser is, whether the call
+    /// says so or not; without a window `web` is clippy's own browser, hidden, whatever it says.
+    #[test]
+    fn web_with_a_window_goes_to_the_lent_browser_and_without_one_stays_hidden() {
+        let ctx = super::Ctx::new(false);
+        let lane = |mut a: serde_json::Value| match super::route(&ctx, "web", &mut a) {
+            Ok(super::Lane::Real { .. }) => "real",
+            Ok(super::Lane::Hidden(_)) => "hidden",
+            Ok(_) => "other",
+            Err(_) => "refused",
+        };
+        let read = json!({"action": "read", "window": "0x890C18"});
+        assert_eq!(lane(read.clone()), "real");
+        let mut said = read;
+        said["desktop"] = json!("real");
+        assert_eq!(lane(said), "real");
+        assert_eq!(lane(json!({"action": "read"})), "hidden");
+        assert_eq!(lane(json!({"action": "read", "desktop": "real"})), "hidden");
+    }
+
     #[test]
     fn a_misspelled_desktop_is_not_made() {
         let mut ctx = super::Ctx::new(false);

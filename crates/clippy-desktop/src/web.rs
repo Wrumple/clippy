@@ -17,7 +17,8 @@
 //! - every agent started on an empty profile: no sign-in, so a marketplace showed its sign-in
 //!   wall. The browser is ONE standing profile per browser, and `action=owner` puts it on the
 //!   owner's screen for them to sign in to a site, or to pass a check that a person is there.
-//!   Clippy never does either for them.
+//!   Clippy never does either for them. That window is framed and watched (`signin.rs`): it
+//!   closes by itself once they are in, and `action=signed_in` tells the agent.
 //! - reading a page took `ui_tree` (10,000 tokens for one product) and going to one took
 //!   three calls. `open` / `read` give the page as text (`reader.rs`).
 //!
@@ -96,7 +97,7 @@ pub fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["open", "read", "click", "fill", "upload", "more", "back", "reload", "tabs", "tab", "close_tab", "owner", "close"], "description": "open: go to url, read it. click: press ref. fill: value into ref. upload: file(s) via ref. more: a list's next part. owner: to the OWNER's screen for their sign-in or captcha."},
+            "action": {"type": "string", "enum": ["open", "read", "click", "fill", "upload", "more", "back", "reload", "tabs", "tab", "close_tab", "owner", "signed_in", "close"], "description": "open: read url. click: press ref. fill: value into ref. upload: files via ref. more: a list's next part. owner: show the OWNER url (sign-in, captcha); signed_in waits."},
             "url": {"type": "string"},
             "ref": {"type": "string"},
             "value": {"type": "string"},
@@ -124,7 +125,16 @@ pub fn schema() -> Value {
 fn profile_base() -> std::path::PathBuf {
     // this crate's tests: a folder of the test run's own, never the one the owner signs in to
     #[cfg(test)]
-    let base = std::env::temp_dir().join(format!("clippy-test-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "clippy-test-{}{}",
+        std::process::id(),
+        // (a sign-in test's profiles are its own: another live test starts on a new folder)
+        if owner_desk() == "Default" {
+            ""
+        } else {
+            "-signin"
+        }
+    ));
     #[cfg(not(test))]
     let base = crate::desktop::settings_dir().unwrap_or_else(std::env::temp_dir);
     base
@@ -286,9 +296,82 @@ fn windows_of(pids: &[(u32, u64)], p: &private::Private) -> Vec<Win> {
         .collect()
 }
 
+/// The windows of clippy's browser (`pid`, born `born`) while it is on the owner's screen, front
+/// to back, on the calling thread's desktop.
+pub(crate) fn handed_windows(pid: u32, born: u64) -> Vec<isize> {
+    windows_of(&[(pid, born)], &private::scan())
+        .into_iter()
+        .filter(|w| private::created(w.pid) == born)
+        .map(|w| w.hwnd)
+        .collect()
+}
+
+/// Those windows asked to close, as the owner's own click on X does (the browser writes its
+/// cookies as it goes).
+pub(crate) fn close_handed(pid: u32, born: u64) {
+    for h in handed_windows(pid, born) {
+        let _ = win::act(HWND(h as *mut _), "close", &json!({}));
+    }
+}
+
+/// Where the page of the sign-in window `h` stands, and its address: all that is taken from it
+/// (what the owner types there is never read: a password box says nothing, and no other
+/// box's text leaves this function). None while it shows no page.
+pub(crate) fn stands(u: &Uia, h: HWND) -> Option<(String, reader::Step)> {
+    let root = u.window(h).ok()?;
+    let doc = u.page_doc(&root, win::page_rect(h))?;
+    let url = doc.value.clone().filter(|v| !v.is_empty())?;
+    let (nodes, _) = u.page(&doc.el, &private::Private::default()).ok()?;
+    let items: Vec<Item> = nodes.iter().map(|n| item_of(n, doc.rect)).collect();
+    let lines = |all: bool| -> Vec<String> {
+        let o = Opts {
+            all,
+            urls: false,
+            images: false,
+            named_items: win::class_of(h) == "MozillaWindowClass",
+        };
+        reader::render(&items, o)
+            .iter()
+            .map(|l| reader::with_refs(l, |_| String::new()))
+            .collect()
+    };
+    let short = lines(false);
+    // a page not filled in yet says nothing
+    if short.is_empty() || u.busy(&doc.el) {
+        return None;
+    }
+    let step = reader::step(&url, &short, &lines(true));
+    Some((url, step))
+}
+
+/// Tests: the desktop that stands in for the owner's screen (nothing of a test shows there).
+#[cfg(test)]
+static TEST_OWNER_DESK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The desktop the owner sees.
+fn owner_desk() -> String {
+    #[cfg(test)]
+    if let Some(d) = TEST_OWNER_DESK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return d;
+    }
+    // a debug build tried end to end, its helper process too, without the owner's screen
+    #[cfg(debug_assertions)]
+    if let Ok(d) = std::env::var("CLIPPY_DEBUG_OWNER_DESK") {
+        return d;
+    }
+    "Default".into()
+}
+
 /// Run `f` on a thread that is on the owner's own desktop (a tool's thread is on a hidden
 /// one). None when this process has no such desktop (it was itself started on a hidden one).
 fn on_owner_desktop<T: Send>(f: impl FnOnce() -> T + Send) -> Option<T> {
+    if owner_desk() != "Default" {
+        return crate::desktop::on_desktop(&owner_desk(), f);
+    }
     std::thread::scope(|s| {
         s.spawn(|| {
             crate::desktop::thread_desktop()
@@ -384,6 +467,12 @@ const ELSEWHERE: &str = "clippy's browser is running where this agent can't see 
 /// End the browser: its windows are asked to close (so it writes its cookies), here and on the
 /// owner's screen; what is still there after 4 s is ended, each process checked by its birth.
 fn end_browser(pids: &[(u32, u64)], p: &private::Private) -> usize {
+    end_browser_in(pids, p, Duration::from_secs(4))
+}
+
+/// [`end_browser`] with the time its windows get to close by themselves: a sign-in made a moment
+/// ago is written as the browser goes, and an ended one loses it.
+fn end_browser_in(pids: &[(u32, u64)], p: &private::Private, grace: Duration) -> usize {
     if pids.is_empty() {
         return 0;
     }
@@ -400,7 +489,7 @@ fn end_browser(pids: &[(u32, u64)], p: &private::Private) -> usize {
             .filter(|(pid, born)| *born != 0 && private::created(*pid) == *born)
             .count()
     };
-    let until = Instant::now() + Duration::from_secs(4);
+    let until = Instant::now() + grace;
     while alive() > 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -795,10 +884,10 @@ fn read(ctx: &mut Ctx, w: &Win, a: &Value, doc: Option<uia::Node>, lead: &str) -
         // a site's own Close on its sign-in box is a visitor's button: Marketplace lists
         // without an account behind it
         Some(what) if what.contains("sign-in") => head.push_str(
-            "NOTE: this looks like a sign-in step. Signing in is the owner's, on their own screen: web action=owner (then open again when they say it is done). Never type their password. (A sign-in box with its own Close button may leave the page readable without an account.)\n",
+            "NOTE: this looks like a sign-in step: clippy's browser is not signed in to this site (a sign-in in the owner's own browser doesn't reach it). It is the owner's to do, once: web action=owner url=<the page you want> puts it on their screen, web action=signed_in tells when it is done. Never type their password. (A sign-in box with its own Close button may leave the page readable without an account.)\n",
         ),
         Some(what) => head.push_str(&format!(
-            "NOTE: this looks like {what}. It is the owner's to pass, on their own screen: web action=owner (then open again when they say it is done). Never solve a check for them\n"
+            "NOTE: this looks like {what}. It is the owner's to pass, on their own screen: web action=owner, then web action=signed_in tells when it is done. Never solve a check for them\n"
         )),
         None => {}
     }
@@ -1015,7 +1104,7 @@ fn window_here(p: &private::Private) -> Result<Win, String> {
     match place(p).0 {
         Place::Here(w) => Ok(w),
         Place::Nowhere => Err("clippy's browser isn't open: web action=open url=...".into()),
-        Place::Owner => Err("clippy's browser is on the owner's screen (handed over with action=owner). When they say they are done: web action=open url=... brings it back".into()),
+        Place::Owner => Err("clippy's browser is on the owner's screen (handed over with action=owner). web action=signed_in waits until they are done; then web action=open url=... carries on hidden".into()),
         Place::Elsewhere => Err(ELSEWHERE.into()),
         Place::Two(why) => Err(why),
     }
@@ -1121,11 +1210,16 @@ fn open(ctx: &mut Ctx, a: &Value) -> R {
                 (None, None) => crate::browser::chosen()?,
             };
             if matches!(other, Place::Owner) {
+                // a window that still asks for the sign-in is not taken from under the owner
+                if let Some(t) = crate::signin::ticket().filter(crate::signin::Ticket::unfinished) {
+                    return Err(not_done(&t));
+                }
                 // the owner is done there: it closes (its cookies written) and comes back hidden
-                end_browser(&pids, &p);
+                end_browser_in(&pids, &p, crate::signin::CLOSE_WAIT);
                 lead = "Closed clippy's browser on the owner's screen; it is hidden again, with what they signed in to".into();
             }
             start(ctx, &c, &url)?;
+            crate::signin::forget();
             let p = private::scan();
             match place(&p).0 {
                 Place::Here(w) => (w, None, true),
@@ -1356,18 +1450,28 @@ fn owner(ctx: &mut Ctx, a: &Value) -> R {
         Place::Two(why) => return Err(why.clone()),
         _ => {}
     }
-    if win::session_locked() {
+    // (a test's owner is a desktop of its own: the PC's state is nothing to it)
+    let real = owner_desk() == "Default";
+    if real && win::session_locked() {
         return Err(
             "the PC is locked: the owner isn't at it. Ask them first, then try again".into(),
         );
     }
-    if win::attention() == "fullscreen game" {
+    if real && win::attention() == "fullscreen game" {
         return Err("the owner is in a fullscreen game: nothing is put on their screen. Ask them first, then try again".into());
     }
     if matches!(at, Place::Owner) {
-        return Ok(Res::text(
-            "clippy's browser is already on the owner's screen. When they say they are done: web action=open url=... brings it back",
-        ));
+        // it is brought up again: it may be behind their windows
+        on_owner_desktop(|| {
+            for w in windows_of(&pids, &private::scan()).iter().take(1) {
+                crate::signin::raise(w.h(), false);
+            }
+        });
+        let site = crate::signin::ticket().map_or_else(|| "a site".into(), |t| t.site());
+        return Ok(Res::text(format!(
+            "clippy's browser is on the owner's screen already, for {site}: brought up again. {}",
+            wait_hint()
+        )));
     }
     // the browser that runs (its sign-ins are the ones meant), else the one asked for, else the
     // owner's setting
@@ -1384,6 +1488,7 @@ fn owner(ctx: &mut Ctx, a: &Value) -> R {
         (None, None) => crate::browser::chosen()?,
     };
     end_browser(&pids, &p);
+    crate::signin::forget();
     let folder = profile_of_key(&c.key);
     if c.kind.family == private::Family::Gecko {
         crate::browser::prepare_gecko(std::path::Path::new(&folder))?;
@@ -1393,10 +1498,109 @@ fn owner(ctx: &mut Ctx, a: &Value) -> R {
     if let Some(why) = private::launch_refusal_in(&line, None) {
         return Err(format!("not started: {why}"));
     }
-    crate::desktop::launch_on_owner(&line)?;
-    Ok(Res::text(format!(
-        "Clippy's browser is now on the OWNER's screen at {url}. Tell them what it is for (signing in to the site - ticking \"Keep me signed in\" - or passing its check) and wait for them to say it is done. Then web action=open url=... closes it there and carries on hidden, signed in. While it is on their screen it is private: clippy doesn't read or drive it"
-    )))
+    let (pid, born) = launch_for_owner(&line)?;
+    let t = crate::signin::Ticket::new(pid, born, &url);
+    crate::signin::keep(&t)?;
+    let site = t.site();
+    // the helper that frames the window, sees when it is done and closes it
+    let watched = start_watch();
+    let mut said = format!(
+        "On the OWNER's screen now: clippy's own window at {site}, on top of the others, in a teal frame that says \"Sign in to {site} for Clippy\". Tell them in one line: sign in THERE (their own browser is another one, and a sign-in in it doesn't count), with \"Keep me signed in\" ticked. It closes by itself once they are in, and the sign-in stays for every later task. {} While it is on their screen you can't read or drive it",
+        wait_hint()
+    );
+    if let Err(e) = watched {
+        said = format!(
+            "Clippy's browser is on the OWNER's screen at {url} ({e}: it has no frame and doesn't close by itself). Tell them to sign in in that window and close it. {}",
+            wait_hint()
+        );
+    }
+    Ok(Res::text(said))
+}
+
+/// The browser started on the owner's screen: its first process and when it was born.
+fn launch_for_owner(line: &str) -> Result<(u32, u64), String> {
+    if owner_desk() != "Default" {
+        return crate::desktop::Desk::create(&owner_desk())?.launch(line, None);
+    }
+    crate::desktop::launch_on_owner(line)
+}
+
+/// The sign-in's helper process started ([`crate::signin::watch_main`]); a test's is a thread.
+fn start_watch() -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let d = owner_desk();
+        std::thread::spawn(move || crate::signin::watch(&d));
+        Ok(())
+    }
+    #[cfg(not(test))]
+    crate::desktop::launch_quiet(&owner_desk(), &format!("signin-watch {}", owner_desk()))
+}
+
+/// How an agent waits for the owner's sign-in.
+fn wait_hint() -> String {
+    let me = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| crate::ext::brand().program.into());
+    format!(
+        "Then web action=signed_in waits for it (100 s a call; call again while it says not yet). If your shell can run a command in the background and wake you when it ends, end your turn on this one instead: \"{me}\" web action=signed_in wait_ms=43200000"
+    )
+}
+
+/// What `open` and `signed_in` answer while the window still asks the owner for something.
+fn not_done(t: &crate::signin::Ticket) -> String {
+    let what = match reader::Step::of_word(&t.step) {
+        Some(reader::Step::Check) => "still shows the check that a person is there",
+        Some(reader::Step::Code) => "still asks for the second step (a code, or an approval)",
+        Some(reader::Step::SignIn | reader::Step::SignedOut) => "is not signed in yet",
+        Some(reader::Step::In) | None => "is still open",
+    };
+    let site = t.site();
+    format!(
+        "not yet: clippy's window for {site} on the owner's screen {what}. If they said they are signed in, they did it in their own browser, which is another one: ask them to sign in in the window with the teal frame, \"Sign in to {site} for Clippy\" (web action=owner brings it up again). web action=signed_in waits for it; web action=close gives up"
+    )
+}
+
+/// `signed_in`: wait (`wait_ms`, 100 s unless said) until the owner's sign-in is done.
+fn signed_in(a: &Value) -> R {
+    let max = arg_i64(a, "wait_ms")
+        .unwrap_or(100_000)
+        .clamp(0, 24 * 3600 * 1000) as u64;
+    let first = crate::signin::ticket().ok_or(
+        "no sign-in is under way: web action=owner url=<the page you want> puts one on the owner's screen",
+    )?;
+    let done = |t: &crate::signin::Ticket| t.state != "waiting";
+    let t = if done(&first) {
+        first
+    } else {
+        crate::wait::until(
+            Duration::from_millis(max),
+            Duration::from_millis(500),
+            Some(Duration::from_millis(1000)),
+            // (a ticket thrown away: the browser was taken back or closed)
+            || match crate::signin::ticket() {
+                Some(t) if !done(&t) => None,
+                Some(t) => Some(t),
+                None => Some(crate::signin::Ticket {
+                    state: "closed".into(),
+                    ..first.clone()
+                }),
+            },
+        )
+        .unwrap_or_else(|| crate::signin::ticket().unwrap_or(first))
+    };
+    let site = t.site();
+    match t.state.as_str() {
+        "signed-in" => Ok(Res::text(format!(
+            "signed in: the owner is in at {site} in clippy's browser, and the window has closed. Carry on hidden: web action=open url={}. The sign-in stays",
+            t.url
+        ))),
+        "closed" => Ok(Res::text(format!(
+            "the window for {site} is closed, and clippy did not see it signed in. web action=open url={} shows whether it is; if not, ask the owner before you put it up again",
+            t.url
+        ))),
+        _ => Err(not_done(&t)),
+    }
 }
 
 /// The line that puts clippy's browser (`path`, on `folder`) on the owner's screen at `url`,
@@ -1408,7 +1612,8 @@ fn owner_line(family: private::Family, path: &str, url: &str, folder: &str) -> O
     let handed = private::HANDED_SWITCH;
     match family {
         private::Family::Chromium => private::agent_browser_line(
-            &format!("\"{path}\"{handed} {url}"),
+            // a window of its own with no tabs and no address bar (`--app`), unlike the owner's
+            &format!("\"{path}\"{handed} --app={url}"),
             &|_| folder.to_string(),
             0,
         ),
@@ -1430,6 +1635,7 @@ fn close(a: &Value) -> R {
         Place::Two(why) if !everywhere => Err(why),
         _ => {
             end_browser(&pids, &p);
+            crate::signin::forget();
             Ok(Res::text(
                 "closed clippy's browser (its sign-ins stay in its profile)",
             ))
@@ -1481,10 +1687,11 @@ pub fn web(ctx: &mut Ctx, a: &Value) -> R {
             "that is the owner's own browser already: a sign-in or a check there is theirs to do; ask them".into(),
         ),
         "owner" | "show" | "sign_in" => owner(ctx, a),
+        "signed_in" => signed_in(a),
         "close" | "stop" if site != Site::Own => Err(THEIRS.into()),
         "close" | "stop" => close(a),
         o => Err(format!(
-            "web action {o:?}: open, read, click, fill, upload, more, back, reload, tabs, tab, close_tab, owner or close"
+            "web action {o:?}: open, read, click, fill, upload, more, back, reload, tabs, tab, close_tab, owner, signed_in or close"
         )),
     }
 }
@@ -2462,6 +2669,209 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         }
     }
 
+    /// A site of the test's own on 127.0.0.1: `/home` is for a visitor with the sign-in's cookie
+    /// and sends any other to `/login`, whose form gives it (kept for a day, as "Keep me signed
+    /// in" is).
+    fn sign_in_site() -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut b = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !b.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(n) if n > 0 => b.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let q = String::from_utf8_lossy(&b).to_string();
+                    let line = q.lines().next().unwrap_or("").to_string();
+                    let went = |to: &str, more: &str| {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {to}\r\n{more}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    };
+                    let page = |body: &str| {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let answer = if line.starts_with("GET /in") {
+                        went("/home", "Set-Cookie: in=1; Max-Age=86400; Path=/\r\n")
+                    } else if line.starts_with("GET /home") && q.contains("in=1") {
+                        page(
+                            "<title>Feed</title><h1>Your feed</h1><p>Hello Sam</p><button>Start a post</button>",
+                        )
+                    } else if line.starts_with("GET /home") {
+                        went("/login", "")
+                    } else if line.starts_with("GET /login") {
+                        page(
+                            "<title>Sign in</title><body style='font:16px Segoe UI;margin:40px'><h1>Sign in</h1><form action='/in'><p><input aria-label='Email' placeholder='Email'></p><p><input type='password' aria-label='Password' placeholder='Password'></p><p><label><input type='checkbox' checked> Keep me signed in</label></p><button>Sign in</button></form>",
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .into()
+                    };
+                    let _ = s.write_all(answer.as_bytes());
+                });
+            }
+        });
+        port
+    }
+
+    /// The owner's desktop of a test, and that desktop's browser gone at the end.
+    struct OwnerDesk;
+    impl OwnerDesk {
+        fn new(name: &str) -> OwnerDesk {
+            *TEST_OWNER_DESK.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.into());
+            OwnerDesk
+        }
+    }
+    impl Drop for OwnerDesk {
+        fn drop(&mut self) {
+            crate::signin::forget();
+            end_browser(&browser_pids(), &private::scan());
+            crate::desktop::on_desktop(D, || end_browser(&browser_pids(), &private::scan()));
+            let _ = std::fs::remove_dir_all(profile_base());
+            *TEST_OWNER_DESK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// The whole of a sign-in: the page asks for one, the window goes to the owner's screen in
+    /// its frame, neither `open` nor `signed_in` takes it for done while it is not, the owner
+    /// signs in, it closes by itself, and the hidden browser is signed in. With
+    /// `CLIPPY_ASK_SHOTS` set to a folder, the framed window is saved there as a picture.
+    #[test]
+    fn a_sign_in_is_seen_done_and_stays_and_is_never_taken_for_done_before() {
+        const OWNER: &str = "clippy-signin-owner";
+        if !crate::live_test::live_desktop("sign-in live")
+            || !crate::testkit::has(crate::testkit::Need::Browser, "sign-in live")
+        {
+            return;
+        }
+        let _one = crate::live_test::serial();
+        crate::util::process_setup();
+        let _desk = crate::desktop::Desk::create(D).expect("the test's desktop");
+        let _owners = crate::desktop::Desk::create(OWNER).expect("the owner's stand-in");
+        let _tidy = Tidy(std::env::temp_dir().join("clippy-signin-live-none"));
+        let _owner = OwnerDesk::new(OWNER);
+        let url = format!("http://127.0.0.1:{}/home", sign_in_site());
+        let mut ctx = Ctx::new(false);
+        let (t, e) = go(&mut ctx, json!({"action": "signed_in"}));
+        assert!(e && t.contains("no sign-in is under way"), "{t}");
+        let t = ok(
+            &mut ctx,
+            json!({"action": "open", "url": url, "browser": "edge"}),
+        );
+        assert!(t.contains("web action=owner url="), "{t}");
+
+        let t = ok(&mut ctx, json!({"action": "owner", "url": url}));
+        assert!(t.contains("in a teal frame"), "{t}");
+        let step = |want: &str, secs: u64| {
+            let t0 = Instant::now();
+            while crate::signin::ticket().is_none_or(|t| t.step != want) {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(secs),
+                    "never {want}: {:?}",
+                    crate::signin::ticket()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        step("sign-in", 30);
+        // not signed in: the window is not taken away, whatever the owner is said to have said
+        let (t, e) = go(&mut ctx, json!({"action": "open", "url": url}));
+        assert!(e && t.contains("is not signed in yet"), "{t}");
+        let (t, e) = go(&mut ctx, json!({"action": "signed_in", "wait_ms": 200}));
+        assert!(e && t.starts_with("not yet"), "{t}");
+
+        let ticket = crate::signin::ticket().unwrap();
+        let shots = std::env::var_os("CLIPPY_ASK_SHOTS").map(std::path::PathBuf::from);
+        crate::desktop::on_desktop(OWNER, || {
+            let h = handed_windows(ticket.pid, ticket.born)[0];
+            let hw = HWND(h as *mut _);
+            // SAFETY: a lookup by class on this thread's desktop.
+            let frame = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                    windows::core::w!("ClippySignIn"),
+                    None,
+                )
+            }
+            .expect("the frame");
+            let (b, f) = (win::frame_of(hw), win::frame_of(frame));
+            assert!(
+                f.t < b.t && f.l < b.l && f.r > b.r && f.b > b.b,
+                "{f:?} {b:?}"
+            );
+            assert!(win::is_own_prompt(frame));
+            if let Some(d) = &shots {
+                let mut img = crate::capture::grab_window(frame, f).unwrap();
+                let page = crate::capture::grab_window(hw, b).unwrap();
+                for y in 0..page.h as usize {
+                    for x in 0..page.w as usize {
+                        let (tx, ty) = (x + (b.l - f.l) as usize, y + (b.t - f.t) as usize);
+                        if tx < img.w as usize && ty < img.h as usize {
+                            let (to, from) = (
+                                (ty * img.w as usize + tx) * 4,
+                                (y * page.w as usize + x) * 4,
+                            );
+                            let px: [u8; 4] = page.px[from..from + 4].try_into().unwrap();
+                            img.px[to..to + 4].copy_from_slice(&px);
+                        }
+                    }
+                }
+                let png = crate::capture::encode(&img, crate::capture::Format::Png).unwrap();
+                std::fs::write(d.join("signin.png"), png).unwrap();
+            }
+            // the owner presses Sign in
+            let u = Uia::new().unwrap();
+            let root = u.window(hw).unwrap();
+            let doc = u.page_doc(&root, win::page_rect(hw)).unwrap();
+            let b = u
+                .find(
+                    &doc.el,
+                    &private::Private::default(),
+                    Some("Sign in"),
+                    Some(uia::type_id("Button").unwrap()),
+                    None,
+                    None,
+                    false,
+                    5,
+                )
+                .unwrap();
+            u.act(&b.first().expect("the button").el, "click", &json!({}))
+                .unwrap();
+        })
+        .expect("the owner's stand-in");
+
+        let t = ok(&mut ctx, json!({"action": "signed_in", "wait_ms": 40000}));
+        assert!(t.starts_with("signed in"), "{t}");
+        assert!(browser_pids().is_empty(), "the window closed by itself");
+        let t = ok(
+            &mut ctx,
+            json!({"action": "open", "url": url, "browser": "edge"}),
+        );
+        assert!(t.contains("Your feed"), "{t}");
+        assert_eq!(crate::signin::ticket(), None);
+
+        // the owner closes the next one without signing in: said as that
+        ok(
+            &mut ctx,
+            json!({"action": "owner", "url": url.replace("/home", "/login")}),
+        );
+        step("sign-in", 30);
+        let ticket = crate::signin::ticket().unwrap();
+        crate::desktop::on_desktop(OWNER, || close_handed(ticket.pid, ticket.born));
+        let t = ok(&mut ctx, json!({"action": "signed_in", "wait_ms": 20000}));
+        assert!(t.contains("did not see it signed in"), "{t}");
+    }
+
     #[test]
     fn a_rich_editor_is_typed_an_upload_and_a_post_are_asked_and_a_lent_window_is_read() {
         if !crate::live_test::live_desktop("web live")
@@ -2700,7 +3110,6 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         for (tool, a) in [
             ("window", json!({"window": win, "action": "close"})),
             ("window", json!({"window": win, "action": "minimize"})),
-            ("window", json!({"window": win, "action": "focus"})),
             (
                 "window",
                 json!({"window": win, "action": "move", "rect": [0, 0, 800, 600]}),
@@ -2726,6 +3135,27 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
             let t = tools::text_of(&r);
             assert!(r.error && t == crate::grant::THEIRS, "{tool} {a}: {t}");
         }
+        // shown again when it is minimized, its place kept; never closed or moved (above)
+        crate::desktop::on_desktop(D, || {
+            use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+            let h = HWND(crate::win::parse_hwnd(&win).unwrap() as *mut _);
+            // SAFETY: the test's own browser window.
+            let _ = unsafe { ShowWindow(h, SW_SHOWMINNOACTIVE) };
+        });
+        let r = tools::call(
+            &mut ctx,
+            "window",
+            json!({"window": win, "action": "restore", "desktop": D}),
+        );
+        let t = tools::text_of(&r);
+        assert!(!r.error && t.contains("shown above the others"), "{t}");
+        let back = crate::desktop::on_desktop(D, || {
+            use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+            let h = HWND(crate::win::parse_hwnd(&win).unwrap() as *mut _);
+            // SAFETY: a query on the test's own window.
+            !unsafe { IsIconic(h) }.as_bool()
+        });
+        assert_eq!(back, Some(true));
         let alive = crate::desktop::on_desktop(D, || window_here(&private::scan()).is_ok());
         assert_eq!(alive, Some(true), "the lent browser is still there");
         for action in ["close", "close_tab"] {

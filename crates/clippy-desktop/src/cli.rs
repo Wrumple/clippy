@@ -781,6 +781,8 @@ pub fn run(argv: &[String]) -> i32 {
         #[cfg(windows)]
         Some("ghost-run") => crate::ghost::keeper_main(&argv[1..]),
         #[cfg(windows)]
+        Some("signin-watch") => crate::signin::watch_main(&argv[1..]),
+        #[cfg(windows)]
         Some("headless") => headless_cmd(argv.get(1).map(String::as_str)),
         #[cfg(windows)]
         Some("devtools") => devtools_cmd(argv.get(1).map(String::as_str)),

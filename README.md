@@ -196,9 +196,12 @@ going out, and only your click answers it.
 <details>
 <summary><b>How signing in, lending and the questions work</b></summary>
 
-**Signing in.** clippy's browser starts with no sign-ins. `web action=owner url=...` puts it on
-your screen so you sign in to a site yourself; after that the agent uses the site hidden. The
-agent never types or sees your password.
+**Signing in.** clippy's browser starts with no sign-ins. When a site needs one, a window of its own
+comes up on your screen, on top, in a teal frame: "Sign in to linkedin.com for Clippy". Sign in
+there with "Keep me signed in" ticked. clippy sees when you are in, closes the window by itself
+and tells the agent; from then on the site is used hidden. If you signed in somewhere else, the
+agent is told that nothing happened yet. clippy looks only at where the page stands (a sign-in
+form, a code, the site); the agent never types or sees your password.
 
 **Your own browser, by your Yes.** The browser you already use is private to clippy: never read,
 never driven. When a task needs a page you are signed in to there, the agent can ask
@@ -209,10 +212,10 @@ private apps can never be lent.
 - While it is lent, the agent can read and click every window and tab of that browser, signed in
   as you. That includes whatever a password manager extension shows inside it. Lend it for a
   task, not by habit.
-- Typing there needs that window in front. clippy never takes your keyboard, pointer or
-  foreground for it.
+- Typing there needs that window in front. clippy never takes your keyboard or pointer for it.
 - Your tabs and windows are yours: a page the agent opens goes in a new tab, and no clippy tool
-  closes, ends, moves or brings forward that browser.
+  closes, ends or moves that browser. A minimized window may be shown again, because a page draws
+  nothing new while minimized; your keyboard stays where it is.
 
 **The questions.** Each is a box on your screen that only your own click answers.
 

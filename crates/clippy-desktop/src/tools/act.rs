@@ -556,8 +556,7 @@ pub(crate) const PAGE_UNKNOWN: &str = "the browser didn't say which page that el
 
 /// What clippy says when text would have to be typed into a window that is not in front on the
 /// owner's own screen (it never takes their foreground, keyboard or pointer for it).
-pub(crate) const TYPING_IN_FRONT: &str =
-    "typing needs that window in front: ask the owner to click it";
+pub(crate) const TYPING_IN_FRONT: &str = "typing into that box needs the window in front, and clippy never takes the owner's keyboard for it. Do this part in clippy's own browser instead, where no window has to be in front: web action=open url=<the page> (not signed in there yet: web action=owner url=<the page>, once). Or ask the owner to click the window";
 
 /// Whether `value` goes into the page element `el` of window `top` by typing ([`type_into`])
 /// rather than by setting its value: a rich editor of a browser's page (uia.rs `types_into`).
@@ -811,9 +810,18 @@ pub fn window(ctx: &mut Ctx, a: &Value) -> R {
     }
     let (w, _) = resolve(a, "window")?;
     let action = arg_str(a, "action").ok_or("give action")?;
-    // the owner's lent browser stays where they put it: closed, moved or brought forward never
+    // the owner's lent browser stays theirs: closed or moved never. Shown, with the keyboard
+    // left where it is, it may be: a page in a minimized window draws nothing new (a form a
+    // press opens never comes)
     if lent_window(w.h()) {
-        return Err(crate::grant::THEIRS.into());
+        if !matches!(action, "restore" | "focus" | "activate") {
+            return Err(crate::grant::THEIRS.into());
+        }
+        return Ok(Res::text(format!(
+            "{}: {}",
+            w.line(),
+            win::show_quietly(w.h())
+        )));
     }
     let done = win::act(w.h(), action, a)?;
     Ok(Res::text(format!("{}: {done}", w.line())))

@@ -24,7 +24,7 @@ clippy makes these promises. A way to break one is a security bug:
   that clippy started.
 - A tool reaches the owner's own desktop (their screen, pointer or keyboard) without
   `desktop=real` and with headless on. By design these do appear there: the questions,
-  the browser when the owner is asked to sign in (`web action=owner`), and ghost apps, which
+  the browser when the owner is asked to sign in (`web action=owner`) with its frame, and ghost apps, which
   run on the owner's desktop cloaked.
 - The helper DLL acts in a process clippy did not start.
 - `clippy install` or `uninstall` damages another program's settings.

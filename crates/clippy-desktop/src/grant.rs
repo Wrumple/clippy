@@ -31,7 +31,7 @@ pub const LENT_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// What clippy says when it would close, end, move or bring forward the owner's lent browser,
 /// or one of its tabs: it is theirs, as they left it.
-pub const THEIRS: &str = "the owner's own browser is theirs: clippy never closes or ends its windows, tabs or processes, and never moves or brings forward its windows (close, close_tab, apps close|stop and window actions are for clippy's own browser)";
+pub const THEIRS: &str = "the owner's own browser is theirs: clippy never closes or ends its windows, tabs or processes, and never moves its windows (close, close_tab, apps close|stop and window actions are for clippy's own browser; window action=restore shows a minimized one, the keyboard left alone)";
 /// How long a no holds: the same browser is not asked about again before then.
 pub const NO_HOLDS: Duration = Duration::from_secs(5 * 60);
 
@@ -257,7 +257,7 @@ pub(crate) fn decide(
                 ends_at: clock_in(LENT_FOR),
             };
             let line = format!(
-                "the owner allowed their {} until {} ({} minutes): overview desktop=real lists its windows, and every tool works on them there. Password fields stay unread; a press that spends still asks them.",
+                "the owner allowed their {} until {} ({} minutes): overview desktop=real lists its windows, and every tool works on them there, web window=<its handle> too. Password fields stay unread; a press that spends still asks them. A minimized window's page draws nothing new: window action=restore shows it. For more than a look, clippy's own browser is better (web with no window: nothing has to be in front, and one sign-in with web action=owner stays).",
                 g.product,
                 g.ends_at,
                 LENT_FOR.as_secs() / 60

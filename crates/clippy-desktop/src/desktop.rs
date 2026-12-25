@@ -848,7 +848,7 @@ impl Desk {
     /// Start a program on this desktop; its window can only show here. Returns its pid and when
     /// it was born (read from its own handle: the pid alone can name another process later).
     pub fn launch(&self, command_line: &str, cwd: Option<&str>) -> Result<(u32, u64), String> {
-        launch_at(Some(&self.name), command_line, cwd, false)
+        launch_at(Some(&self.name), command_line, cwd, false, false)
     }
 
     /// [`Desk::launch`], and with `job` the program (and all it starts) goes into this
@@ -859,7 +859,7 @@ impl Desk {
         cwd: Option<&str>,
         job: bool,
     ) -> Result<(u32, u64), String> {
-        launch_at(Some(&self.name), command_line, cwd, job)
+        launch_at(Some(&self.name), command_line, cwd, job, false)
     }
 }
 
@@ -1025,9 +1025,12 @@ fn launch_at(
     command_line: &str,
     cwd: Option<&str>,
     job: bool,
+    // its first window shows without becoming the active one
+    unfocused: bool,
 ) -> Result<(u32, u64), String> {
     use windows::Win32::System::Threading::{
-        CREATE_SUSPENDED, DETACHED_PROCESS, ResumeThread, STARTF_USESTDHANDLES,
+        CREATE_SUSPENDED, DETACHED_PROCESS, ResumeThread, STARTF_USESHOWWINDOW,
+        STARTF_USESTDHANDLES,
     };
     let mut dt = desktop.map(|d| crate::util::wide(&format!("WinSta0\\{d}")));
     let (line, console, host) = match own_console_line(command_line) {
@@ -1049,7 +1052,13 @@ fn launch_at(
             .map(|d| PWSTR(d.as_mut_ptr()))
             .unwrap_or(PWSTR::null()),
         // empty standard handles: never this process's own (bInheritHandles stays false)
-        dwFlags: STARTF_USESTDHANDLES,
+        dwFlags: if unfocused {
+            STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+        } else {
+            STARTF_USESTDHANDLES
+        },
+        // (read only with STARTF_USESHOWWINDOW)
+        wShowWindow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE.0 as u16,
         ..Default::default()
     };
     let held = if job { self::job() } else { None };
@@ -1132,12 +1141,57 @@ fn console_client(
 /// thread is on a hidden one, and a program started with no desktop named may be born there).
 /// Only for what the owner must see and do themselves (`web action=owner`).
 pub fn launch_on_owner(command_line: &str) -> Result<(u32, u64), String> {
-    launch_at(Some("Default"), command_line, None, false)
+    launch_at(Some("Default"), command_line, None, false, true)
+}
+
+/// Start this program again on `desktop` with no window of its own, none of this process's
+/// handles and, where Windows allows it, outside this process's job: it stays when the agent's
+/// session ends (the helper that watches a sign-in: `signin.rs`).
+pub fn launch_quiet(desktop: &str, args: &str) -> Result<(), String> {
+    use windows::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, PROCESS_CREATION_FLAGS,
+    };
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let line = format!("\"{}\" {args}", me.display());
+    let mut dt = crate::util::wide(&format!("WinSta0\\{desktop}"));
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(dt.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut last = String::new();
+    for job in [CREATE_BREAKAWAY_FROM_JOB, PROCESS_CREATION_FLAGS(0)] {
+        let mut cmd = crate::util::wide(&line);
+        let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: writable NUL-terminated buffers that outlive the call; handles closed at once.
+        unsafe {
+            match CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(cmd.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | job,
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            ) {
+                Ok(()) => {
+                    let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
+                    let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
+                    return Ok(());
+                }
+                Err(e) => last = e.message(),
+            }
+        }
+    }
+    Err(format!("couldn't start the sign-in helper: {last}"))
 }
 
 /// Start a program in the ordinary way (this session's own desktop, visible there).
 pub fn launch_plain(command_line: &str, cwd: Option<&str>) -> Result<u32, String> {
-    launch_at(None, command_line, cwd, false).map(|(pid, _)| pid)
+    launch_at(None, command_line, cwd, false, false).map(|(pid, _)| pid)
 }
 
 /// The program a command line starts and the rest of the line (from the first character after

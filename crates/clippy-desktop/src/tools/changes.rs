@@ -49,7 +49,11 @@ pub fn closes(name: &str, a: &Value) -> bool {
     match name {
         "act" | "window" => action == "close",
         "apps" => matches!(action, "close" | "stop"),
-        "web" => matches!(action, "close" | "stop" | "close_tab"),
+        "web" => matches!(
+            action,
+            // (`owner` ends the hidden browser before it shows it: held, it took 4 s to go)
+            "close" | "stop" | "close_tab" | "owner" | "show" | "sign_in"
+        ),
         _ => false,
     }
 }

@@ -843,6 +843,38 @@ pub fn act(h: HWND, action: &str, a: &Value) -> Result<String, String> {
     }
 }
 
+/// Show a window of the owner's above their others without giving it the keyboard: a minimized
+/// one comes back as it was, one that is behind comes up.
+pub fn show_quietly(h: HWND) -> &'static str {
+    let there = foreground() == h.0 as isize;
+    // SAFETY: window calls on a live handle the caller resolved.
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        if !there {
+            // topmost and back: Windows puts a background program's window no higher than the
+            // one in front by any other way
+            for z in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                let _ = SetWindowPos(
+                    h,
+                    Some(z),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+    if there {
+        "in front already"
+    } else {
+        "shown above the others; the keyboard stays where the owner has it. Its page draws and presses work; typing into a site's editor there still needs the owner to click it"
+    }
+}
+
 /// The input desktop's name: "Default" while the owner's desktop shows, "Winlogon" when the
 /// session is locked (or UAC / Ctrl+Alt+Del is up), "Screen-saver" while a saver runs; None
 /// when it can't be opened (locked, from a process that isn't allowed to look).
@@ -1454,7 +1486,8 @@ pub fn own_prompt(class: &str, _process: &str) -> bool {
 
 /// [`own_prompt`] of a window handle (or of the dialog a control of it belongs to).
 pub fn is_own_prompt(h: HWND) -> bool {
-    class_of(root_of(h)) == crate::gate::ASK_CLASS
+    // (the sign-in's frame belongs to the browser's window: that is its root)
+    class_of(root_of(h)) == crate::gate::ASK_CLASS || class_of(h) == crate::signin::FRAME_CLASS
 }
 
 #[cfg(test)]
