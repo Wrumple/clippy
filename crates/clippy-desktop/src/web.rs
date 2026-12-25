@@ -279,8 +279,10 @@ pub(crate) fn runs_on(folder: &str) -> bool {
 
 /// The profile folder `launch` gives the browser of `key`: never the shared browser's (a profile
 /// is one process on one desktop: started on an agent's own, every other agent would be shut out
-/// of the sign-ins). The first of a few that nobody runs on, or the one running here.
+/// of the sign-ins). The first of a few that nobody runs on, or the one running here (not a
+/// Firefox: it hands nothing to the copy that runs, [`GECKO_RUNNING`]).
 pub fn launch_folder(key: &str) -> String {
+    let gecko = crate::browser::by_key(key).is_some_and(|k| k.family == private::Family::Gecko);
     let procs = all_procs();
     let here = win::windows_here();
     let runs_here = |pid: u32| here.iter().any(|h| win::pid_of(HWND(*h as *mut _)) == pid);
@@ -292,7 +294,7 @@ pub fn launch_folder(key: &str) -> String {
         procs
             .iter()
             .find(|(.., k)| k.eq_ignore_ascii_case(&name(*n)))
-            .is_none_or(|(pid, ..)| runs_here(*pid))
+            .is_none_or(|(pid, ..)| !gecko && runs_here(*pid))
     };
     profile_of_key(&name((1..=32).find(free).unwrap_or(1)))
 }
@@ -3765,7 +3767,8 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         let waiter = std::thread::spawn({
             let win = win.clone();
             move || {
-                let mut c = Ctx::new(false);
+                // (a command line's: a server's end would close the agent's pages)
+                let mut c = Ctx::new(true);
                 let a = json!({"text": "Nothing like this", "in": win, "timeout_ms": 9000, "desktop": D});
                 let t0 = Instant::now();
                 let r = tools::call(&mut c, "wait_for", a);
@@ -3839,42 +3842,16 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         })
         .unwrap();
         back.expect("Chrome back at a web page");
-        // a second window, handed to the running Chrome by the same program on its desktop
-        let r = tools::call(
-            &mut ctx,
-            "launch",
-            json!({"command": format!("\"{}\" --new-window chrome://newtab", chrome.path.display()), "desktop": D}),
-        );
-        let launched = tools::text_of(&r);
-        let t0 = Instant::now();
-        let second = loop {
-            let tree = browser_tree(bpid);
-            let seen = crate::desktop::on_desktop(D, || {
-                win::browser_windows_here()
-                    .into_iter()
-                    .map(|(h, pid)| {
-                        let hw = HWND(h as *mut _);
-                        (h, pid, win::page_rect(hw).is_some(), win::text_of(hw))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap();
-            if let Some((h, ..)) = seen
-                .iter()
-                .find(|(h, pid, page, _)| *h != hwnd && tree.contains(pid) && *page)
-            {
-                break *h;
-            }
-            assert!(
-                t0.elapsed() < Duration::from_secs(8),
-                "no second window: launch said {launched}; windows {seen:?}"
-            );
-            std::thread::sleep(Duration::from_millis(200));
-        };
+        // a second window of the running Chrome, as another agent's `open` makes one
+        let second = crate::desktop::on_desktop(D, || new_window(&chrome, "about:blank"))
+            .unwrap()
+            .expect("a second window");
+        assert_ne!(second, hwnd);
         let second_hex = crate::util::hwnd_hex(second);
         let at_newtab = crate::desktop::on_desktop(D, || -> Result<String, String> {
             let u = Uia::new()?;
             let w = win::resolve(&json!(second_hex), &private::Private::default())?;
+            go_settled(&u, &w, "chrome://newtab")?;
             settle(&u, w.h(), None, Duration::from_secs(6)).map(|d| d.value.unwrap_or_default())
         })
         .unwrap()
@@ -3911,23 +3888,26 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
             );
         }
         owners().clear();
-        // F8: a second of clippy's browsers (one `launch` started): named, neither driven
+        // F8: a browser `launch` started has a folder of its own: `web` neither drives nor ends it
         let r = tools::call(
             &mut ctx,
             "launch",
-            json!({"command": format!("msedge.exe {}", file("two.html")), "desktop": D}),
+            json!({"command": format!("msedge.exe {}", file("one.html")), "desktop": D}),
         );
         assert!(!r.error, "{}", tools::text_of(&r));
-        for action in ["read", "close"] {
-            let (t, e) = go(&mut ctx, json!({"action": action}));
-            assert!(
-                e && t.contains("more than one of clippy's browsers"),
-                "{action}: {t}"
-            );
-        }
-        let t = ok(&mut ctx, json!({"action": "close", "everywhere": true}));
+        let launched = || {
+            let mut v = all_procs();
+            v.retain(|p| p.2.contains("-launch"));
+            v
+        };
+        assert_eq!(launched().len(), 1);
+        let t = ok(&mut ctx, json!({"action": "read", "window": win}));
+        assert!(t.contains("Page two"), "{t}");
+        let t = ok(&mut ctx, json!({"action": "close"}));
         assert!(t.contains("closed"), "{t}");
-        assert!(browser_procs().is_empty(), "both ended");
+        assert!(browser_procs().is_empty(), "clippy's ended");
+        assert_eq!(launched().len(), 1, "the other did not");
+        crate::desktop::on_desktop(D, || end_browser(&pids_of(&launched()), &private::scan()));
     }
 
     /// Firefox as clippy's browser (`browser=firefox`: an installed one, or the unpacked copy
@@ -4116,12 +4096,15 @@ document.getElementById('chat').addEventListener('keydown', e => { if (e.key ===
         assert!(t.contains("Page two"), "tab Two: {t}");
         let t = ok(&mut ctx, json!({"action": "close_tab"}));
         assert!(t.contains("Page one"), "close_tab: {t}");
-        // the same Firefox started again (launch puts it on the same profile folder) is not
-        // started: it would only ask to close this one
+        // the same Firefox started again by `launch`: beside this one, on a folder of its own
         let a = json!({"command": format!("\"{}\" {}", ff.path.display(), file("two.html")), "desktop": D});
         let r = tools::call(&mut ctx, "launch", a);
         let t = tools::text_of(&r);
-        assert!(r.error && t == GECKO_RUNNING, "a second Firefox: {t}");
+        assert!(!r.error, "a second Firefox: {t}");
+        let mut second = all_procs();
+        second.retain(|p| p.2.contains("-launch"));
+        assert_eq!(second.len(), 1, "{t}");
+        crate::desktop::on_desktop(D, || end_browser(&pids_of(&second), &private::scan()));
         let t = ok(&mut ctx, json!({"action": "tabs"}));
         assert!(t.starts_with("1 tab(s)"), "{t}");
         // its picture on the hidden desktop
