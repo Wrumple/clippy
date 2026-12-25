@@ -154,6 +154,11 @@ impl Worker {
                 // process per call: its apps stay until `apps action=stop`.
                 if end_apps && !cli {
                     ctx.end_started();
+                    // its pages in the shared browser too (its elements let go first: a held one
+                    // keeps a closed window's process up)
+                    ctx.refs.release();
+                    ctx.uia = None;
+                    crate::web::leave();
                 }
                 drop(ctx);
                 drop(desk);

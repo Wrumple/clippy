@@ -2875,15 +2875,20 @@ mod ask {
         let text = text.to_string();
         // a thread of its own: this one may be on a hidden desktop, and a box made there is
         // seen by nobody. A new thread is on the desktop the process was started on
-        let answer = std::thread::spawn(move || {
-            if crate::desktop::thread_desktop().is_none_or(|d| !d.eq_ignore_ascii_case("Default")) {
-                return None;
-            }
-            Some(ask_box(&text, WAIT_MS, ARM_MS, &|_| {}))
-        })
-        .join()
-        .ok()
-        .flatten();
+        // (and the shared browser's keyboard is let go meanwhile: other agents work on)
+        let answer = crate::share::aside(|| {
+            std::thread::spawn(move || {
+                if crate::desktop::thread_desktop()
+                    .is_none_or(|d| !d.eq_ignore_ascii_case("Default"))
+                {
+                    return None;
+                }
+                Some(ask_box(&text, WAIT_MS, ARM_MS, &|_| {}))
+            })
+            .join()
+            .ok()
+            .flatten()
+        });
         match answer {
             Some(IDYES) => Answer::Yes,
             Some(IDTIMEOUT) => Answer::Late,

@@ -127,8 +127,9 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
 /// The page a window shows, out of the browser's list (`/json/list`), as the path its DevTools
 /// socket is at. A browser window's title begins with its page's title (an app window's IS
 /// it); with one page open that page is it; several pages and none in the title: None (a
-/// wrong page's picture would pass for this window).
-pub fn pick(list: &str, title: &str) -> Option<String> {
+/// wrong page's picture would pass for this window). Several when two pages have one title and
+/// one address: [`Page::open`] tells them apart by where their windows are.
+pub fn pick(list: &str, title: &str, url: impl FnOnce() -> Option<String>) -> Option<Vec<String>> {
     let v: Value = serde_json::from_str(list).ok()?;
     let pages: Vec<(&str, &str)> = v
         .as_array()?
@@ -149,11 +150,37 @@ pub fn pick(list: &str, title: &str) -> Option<String> {
                     || rest.starts_with(" and ")
             })
     };
-    let (id, _) = pages
+    let best = pages
         .iter()
         .filter(|(_, t)| shows(t))
-        .max_by_key(|(_, t)| t.len())?;
-    Some(format!("/devtools/page/{id}"))
+        .map(|(_, t)| t.len())
+        .max()?;
+    let alike: Vec<&str> = pages
+        .iter()
+        .filter(|(_, t)| shows(t) && t.len() == best)
+        .map(|(id, _)| *id)
+        .collect();
+    // two pages of one title (another agent's in the shared browser among them): the window's
+    // own address says which, and with none it is not guessed
+    let alike = match alike.as_slice() {
+        [one] => vec![*one],
+        many => {
+            let at = url()?;
+            let of = |id: &str| {
+                v.as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|t| t["id"] == id && t["url"].as_str() == Some(at.as_str()))
+                })
+            };
+            many.iter().copied().filter(|id| of(id)).collect()
+        }
+    };
+    (!alike.is_empty()).then(|| {
+        alike
+            .iter()
+            .map(|id| format!("/devtools/page/{id}"))
+            .collect()
+    })
 }
 
 /// The process listening on loopback `port` (IPv4 or IPv6), None when none is.
@@ -365,14 +392,63 @@ pub struct Page {
 
 impl Page {
     /// The page the window titled `title` shows, in the browser listening on loopback `port`.
-    pub fn open(port: u16, title: &str) -> Result<Page, String> {
+    pub fn open(
+        port: u16,
+        title: &str,
+        url: impl FnOnce() -> Option<String>,
+        corner: impl FnOnce() -> Option<(i64, i64)>,
+    ) -> Result<Page, String> {
         let list = http_get(port, "/json/list")?;
-        let path = pick(&list, title)
+        let paths = pick(&list, title, url)
             .ok_or("the browser has several pages open and none is named in this window's title")?;
-        Ok(Page {
-            ws: Ws::open(port, &path)?,
-            id: 0,
-        })
+        let page = |path: &str| -> Result<Page, String> {
+            Ok(Page {
+                ws: Ws::open(port, path)?,
+                id: 0,
+            })
+        };
+        if let [one] = paths.as_slice() {
+            return page(one);
+        }
+        // the same page open twice, maybe another agent's: the one in this window
+        const ALIKE: &str = "the same page is open in another window too, and the browser didn't say which is this one's: read it with web action=read, or go to another address first";
+        let (x, y) = corner().ok_or(ALIKE)?;
+        let mut here: Vec<(i64, Page)> = Vec::new();
+        for path in &paths {
+            let mut p = page(path)?;
+            let v = p.ask("Browser.getWindowForTarget", json!({}))?;
+            let n = |k: &str| v.pointer(k).and_then(Value::as_i64);
+            if let (Some(id), Some(l), Some(t)) =
+                (n("/windowId"), n("/bounds/left"), n("/bounds/top"))
+                && (l - x).abs() <= 2
+                && (t - y).abs() <= 2
+            {
+                here.push((id, p));
+            }
+        }
+        // (two tabs of one window are one agent's: either is the page)
+        let one = here.iter().all(|(id, _)| *id == here[0].0);
+        here.into_iter()
+            .next()
+            .filter(|_| one)
+            .map(|(_, p)| p)
+            .ok_or_else(|| ALIKE.into())
+    }
+
+    /// One question to the page's browser and its answer.
+    fn ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.id += 1;
+        let ask = json!({"id": self.id, "method": method, "params": params});
+        self.ws.send(0x1, ask.to_string().as_bytes())?;
+        let until = Instant::now() + WAIT;
+        while Instant::now() < until {
+            let mut v: Value = serde_json::from_slice(&self.ws.message()?)
+                .map_err(|e| format!("DevTools: {e}"))?;
+            if v["id"].as_u64() == Some(self.id) {
+                return Ok(v["result"].take());
+            }
+        }
+        Err(format!("the browser did not answer {method}"))
     }
 
     /// The page as it shows NOW. `exact`: PNG (every pixel as drawn, a screenshot); else JPEG
@@ -499,6 +575,14 @@ mod live {
         static OPEN: RefCell<Option<(isize, u16, Instant, Page)>> = const { RefCell::new(None) };
     }
 
+    /// The window's corner as the browser counts it (at 100 % scale).
+    fn corner(w: &Win) -> Option<(i64, i64)> {
+        // SAFETY: a pure query on a window handle.
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(w.h()) } as i64;
+        let r = crate::win::outer_of(w.h());
+        (dpi > 0).then(|| (i64::from(r.l) * 96 / dpi, i64::from(r.t) * 96 / dpi))
+    }
+
     /// The page window `w` shows, as the browser draws it now. None: this window has no
     /// DevTools port (its picture is the window's own). Err: it has one and gave no picture.
     pub fn picture(w: &Win, exact: bool) -> Option<Result<Image, String>> {
@@ -515,7 +599,12 @@ mod live {
                 return Ok(img);
             }
             *open = None;
-            let mut page = Page::open(port, &w.title)?;
+            let mut page = Page::open(
+                port,
+                &w.title,
+                || crate::web::address_of(w.h()),
+                || corner(w),
+            )?;
             let img = page.shot(exact)?;
             *open = Some((w.hwnd, port, Instant::now(), page));
             Ok(img)
@@ -571,27 +660,48 @@ mod tests {
         ])
         .to_string();
         // an app window's title IS its page's; a browser window's begins with it
-        assert_eq!(pick(&list, "Demo").as_deref(), Some("/devtools/page/AAA-1"));
         assert_eq!(
-            pick(&list, "Demo page two - Profile 1 - Microsoft Edge").as_deref(),
+            pick(&list, "Demo", || None).map(|v| v.join(" ")).as_deref(),
+            Some("/devtools/page/AAA-1")
+        );
+        assert_eq!(
+            pick(&list, "Demo page two - Profile 1 - Microsoft Edge", || None)
+                .map(|v| v.join(" "))
+                .as_deref(),
             Some("/devtools/page/BBB-2")
         );
         // several pages and none in the title: no picture of a wrong page
-        assert_eq!(pick(&list, "Something else"), None);
+        assert_eq!(pick(&list, "Something else", || None), None);
         // one page is it only when the window shows it: a browser answering on a port it was
         // never this window's gives a page of its own (a decoy's)
         let one = json!([{"type": "page", "id": "ONLY", "title": "t5"}, {"type": "iframe", "id": "F", "title": "t5"}]).to_string();
-        assert_eq!(pick(&one, "t4"), None);
-        assert_eq!(pick(&one, "t5").as_deref(), Some("/devtools/page/ONLY"));
+        assert_eq!(pick(&one, "t4", || None), None);
+        assert_eq!(
+            pick(&one, "t5", || None).map(|v| v.join(" ")).as_deref(),
+            Some("/devtools/page/ONLY")
+        );
         // a page title that is only the start of a word of the window's is not it
         let decoy = json!([{"type": "page", "id": "D", "title": "Bank"}]).to_string();
-        assert_eq!(pick(&decoy, "Banking - Microsoft Edge"), None);
+        assert_eq!(pick(&decoy, "Banking - Microsoft Edge", || None), None);
         assert_eq!(
-            pick(&decoy, "Bank - Microsoft Edge").as_deref(),
+            pick(&decoy, "Bank - Microsoft Edge", || None)
+                .map(|v| v.join(" "))
+                .as_deref(),
             Some("/devtools/page/D")
         );
-        assert_eq!(pick("[]", "x"), None);
-        assert_eq!(pick("not json", "x"), None);
+        // two agents at pages of one title: the window's address says which, or none is taken
+        let two = r#"[{"id":"A","type":"page","title":"Home","url":"https://a.example/"},{"id":"B","type":"page","title":"Home","url":"https://b.example/"}]"#;
+        assert_eq!(pick(two, "Home - Microsoft Edge", || None), None);
+        assert_eq!(
+            pick(two, "Home - Microsoft Edge", || Some(
+                "https://b.example/".into()
+            ))
+            .map(|v| v.join(" "))
+            .as_deref(),
+            Some("/devtools/page/B")
+        );
+        assert_eq!(pick("[]", "x", || None), None);
+        assert_eq!(pick("not json", "x", || None), None);
     }
 
     /// The port is a window's only when its own process tree listens on it.
@@ -734,7 +844,7 @@ mod tests {
     fn a_page_is_pictured_over_the_browsers_own_port_each_time_anew() {
         crate::util::process_setup();
         let (port, served) = browser(vec![[200, 30, 10], [10, 30, 200]]);
-        let mut page = Page::open(port, "Demo").unwrap();
+        let mut page = Page::open(port, "Demo", || None, || None).unwrap();
         let first = page.shot(true).unwrap();
         assert_eq!((first.w, first.h), (300, 200));
         assert_eq!(&first.px[..3], &[200, 30, 10], "PNG: every pixel as drawn");
@@ -767,7 +877,7 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         drop(l);
         assert!(
-            Page::open(port, "x")
+            Page::open(port, "x", || None, || None)
                 .err()
                 .unwrap()
                 .contains("DevTools port")
@@ -798,7 +908,7 @@ mod tests {
             let _ = client_frame(&mut s);
             s.write_all(&frame(true, 8, b"")).unwrap();
         });
-        let mut page = Page::open(port, "x").unwrap();
+        let mut page = Page::open(port, "x", || None, || None).unwrap();
         assert!(
             page.shot(false)
                 .err()

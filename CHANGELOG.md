@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.0
+
+Several agents use clippy's browser at the same time, signed in.
+
+### Added
+
+- Each agent has a window of its own in the one browser. It sees and drives only its own pages, and
+  what two agents type at the same moment lands in the right page. Firefox still takes one agent at
+  a time.
+- A sign-in on your screen stops nobody: a site you sign in to gets a profile of its own, and the
+  other agents work on meanwhile. After it, every agent is signed in there.
+- `overview` and `apps` list the agent's pages in clippy's browser.
+
+### Changed
+
+- `web action=close` and the end of a session close that agent's pages. The browser ends with the
+  last one. A page whose agent was killed is closed within seconds.
+- `web action=close everywhere=true` is refused while other agents have pages open.
+- A browser started with `launch` has a profile apart from `web`'s, without its sign-ins.
+- A cart filled in clippy's browser before you signed in to that site is not carried over.
+
+### Fixed
+
+- `web action=fill` on a box the page had only just made lost letters. The box is read back and
+  given the text again when it doesn't match.
+- `web action=fill` on a drop-down list said it was set while the list kept its old choice. The
+  choice is made now, or the answer says that there is none by that name.
+- A page that shows its menus first and its content seconds later is read once the content is there.
+- The sign-in window comes back up if it was minimized before you touched it, and a site's own
+  sign-in pop-up (Google, Microsoft) is no longer behind it.
+
 ## 0.4.1
 
 ### Fixed

@@ -109,6 +109,8 @@ pub mod private;
 #[cfg(windows)]
 pub mod procs;
 #[cfg(windows)]
+pub mod share;
+#[cfg(windows)]
 pub mod signin;
 #[cfg(windows)]
 #[doc(hidden)]

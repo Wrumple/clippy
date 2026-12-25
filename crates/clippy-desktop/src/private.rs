@@ -465,6 +465,20 @@ pub fn created(pid: u32) -> u64 {
     created_of(h.0)
 }
 
+/// Whether the process `pid` born at `born` still runs. (One that has ended keeps its pid and
+/// its times for as long as anybody holds a handle to it: [`created`] alone says it is there.)
+pub fn running(pid: u32, born: u64) -> bool {
+    use windows::Win32::System::Threading::GetExitCodeProcess;
+    let Some(h) = open_query(pid) else {
+        return false;
+    };
+    let mut code = 0u32;
+    // SAFETY: an out-pointer to a local, a handle open for the call.
+    let known = unsafe { GetExitCodeProcess(h.0, &mut code) }.is_ok();
+    // STILL_ACTIVE
+    created_of(h.0) == born && (!known || code == 259)
+}
+
 /// The creation time of the process behind a handle (0 when unreadable).
 pub fn created_of(h: HANDLE) -> u64 {
     let (mut c, mut e, mut k, mut u) = (
