@@ -293,9 +293,9 @@ fn adopts(
 /// (`<settings folder>\\browser-<name>`) and its agent switches first.
 pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
     let given = arg_str(a, "command").unwrap_or("").trim().to_string();
-    // the folder web gives the same program (one browser, one folder)
+    // a folder of its own, never the shared browser's (`web`: it has the sign-ins)
     let (prog, _) = crate::desktop::split_program(&given);
-    let folder = |exe: &str| crate::web::profile_of_key(&crate::browser::launch_key(prog, exe));
+    let folder = |exe: &str| crate::web::launch_folder(&crate::browser::launch_key(prog, exe));
     // the DevTools port (loopback) only while the owner's setting allows it: it is there for
     // the page's live picture on the hidden desktop, and any program of this PC can use it
     let devtools = crate::desktop::devtools_enabled();
@@ -325,7 +325,7 @@ pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
     a2["command"] = json!(line);
     let mut r = launch_line(ctx, &a2, true)?;
     if let Some(Part::Text(t)) = r.parts.first_mut() {
-        t.push_str("\nOn a profile folder of its own (none of the owner's logins), with the switches an agent's browser needs");
+        t.push_str("\nOn a profile folder of its own (no sign-ins in it: a site the owner signed in to is web action=open), with the switches an agent's browser needs");
         if !devtools && !gecko {
             t.push_str(&format!(
                 "\nNo DevTools port ({} devtools is off): a picture of its page here is a still; ui_tree, act and web read and drive it live",
@@ -342,7 +342,7 @@ pub fn launch(ctx: &mut Ctx, a: &Value) -> R {
 pub fn launch_web(ctx: &mut Ctx, line: &str, wait_ms: u64) -> R {
     launch_line(
         ctx,
-        &json!({"command": line, "wait_ms": wait_ms, "fallback": false}),
+        &json!({"command": line, "wait_ms": wait_ms, "fallback": false, "keep": true}),
         false,
     )
 }
@@ -897,6 +897,9 @@ pub fn apps(ctx: &mut Ctx, a: &Value) -> R {
                 }
                 if p.granted.contains(&pid) {
                     return Err(crate::grant::THEIRS.into());
+                }
+                if crate::share::here() {
+                    return Err("that is clippy's browser, shared with other agents: web action=close closes your pages in it".into());
                 }
                 if action == "close" {
                     for w in &by_pid[&pid] {

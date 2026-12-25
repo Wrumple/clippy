@@ -656,6 +656,7 @@ mod server {
         // the private scan's first run reads every running program's version resource (cached
         // for the process's life): 270-340 ms that the agent's first call waited for, now read
         // while it is still reading the tool list
+        crate::share::serving();
         let _ = std::thread::Builder::new()
             .name("clippy-warm".into())
             .spawn(|| drop(crate::private::scan()));

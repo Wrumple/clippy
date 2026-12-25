@@ -282,6 +282,10 @@ fn shown_windows(all: bool) -> Vec<Shown> {
         if ghost_call && !crate::ghost::is_ghost(h) {
             continue;
         }
+        // another agent's page in the shared browser is not there for this one
+        if crate::share::foreign(h) {
+            continue;
+        }
         let ex = match crate::ghost::own_ex(h) {
             Some(own) if ghost_call => own,
             _ => ex,
@@ -584,6 +588,9 @@ pub fn resolve(want: &Value, private: &Private) -> Result<Win, String> {
         // A handle names a window on ANY desktop: one from another desktop is refused here
         // (as built a call on the hidden desktop read the owner's desktop icons by handle)
         let root = if root.0.is_null() { hw } else { root };
+        if crate::share::foreign(root) {
+            return Err(crate::share::THEIRS.into());
+        }
         if !crate::desktop::ghost() && !here.contains(&(root.0 as isize)) {
             if let Some(w) = by_pid(h) {
                 return Ok(w);

@@ -457,6 +457,15 @@ fn named_test_desktop(want: &Option<String>) -> bool {
     cfg!(test) && want.as_deref().is_some_and(|w| w.starts_with("clippy-"))
 }
 
+/// Whether a call's `window` is a handle of a window on the shared browser's desktop.
+#[cfg(windows)]
+fn in_shared_browser(args: &Value) -> bool {
+    args.get("window")
+        .and_then(Value::as_str)
+        .and_then(crate::win::parse_hwnd)
+        .is_some_and(crate::share::on_desk)
+}
+
 /// Where a call goes: its tool checked, its arguments checked against the tool's schema, its
 /// `desktop` read (and taken out). A ref names the desktop it was made on: a call that names
 /// no desktop goes there, one that names another is refused.
@@ -566,15 +575,29 @@ pub fn route(ctx: &Ctx, name: &str, args: &mut Value) -> Result<Lane, Res> {
         _ if name == "web"
             && ctx.desk.is_none()
             && args.get("window").is_some_and(|w| !w.is_null())
+            && !in_shared_browser(args)
             && !matches!(target, Target::Session)
             && !named_test_desktop(&want) =>
         {
             Target::Real
         }
-        // clippy's browser lives on the hidden desktop whatever the "Headless apps" switch
-        // says: only its `owner` action ever shows it, and that names the owner's desktop
-        Target::Real if name == "web" && ctx.desk.is_none() => {
-            Target::Hidden(crate::desktop::headless_name())
+        // clippy's browser lives on a hidden desktop of its own, every agent's window in it,
+        // whatever the call or the "Headless apps" switch says: only its `owner` action ever
+        // shows a page, and that names the owner's desktop
+        _ if name == "web"
+            && ctx.desk.is_none()
+            && !matches!(target, Target::Session)
+            && !named_test_desktop(&want) =>
+        {
+            Target::Hidden(crate::share::desk())
+        }
+        // one of its windows named by its handle: the call goes to it
+        Target::Hidden(ref d)
+            if ctx.desk.is_none()
+                && *d == crate::desktop::headless_name()
+                && in_shared_browser(args) =>
+        {
+            Target::Hidden(crate::share::desk())
         }
         t => t,
     };
@@ -621,6 +644,16 @@ pub fn finish_hidden(name: &str, desk: &str, from_owner: bool, r: &mut Res) {
                 "\nGhost apps: {n} window(s) on the owner's desktop, invisible (apps desktop=ghost lists them)"
             ));
         }
+    }
+    // so is the shared browser, on a desktop of its own
+    if !r.error
+        && headless
+        && from_owner
+        && matches!(name, "overview" | "apps")
+        && let Some(pages) = crate::web::pages_line()
+        && let Some(Part::Text(t)) = r.parts.first_mut()
+    {
+        t.push_str(&pages);
     }
     if headless && let Some(note) = crate::desktop::agent_note() {
         r.prefix(&format!("Desktop {desk}: {note}"));
@@ -709,9 +742,22 @@ pub fn call_here(ctx: &mut Ctx, name: &str, args: Value) -> Res {
         let before = watch.then(changes::Seen::now);
         // an MCP server's call on the owner's desktop: a refusal of their browser names the ask
         let offer = !ctx.cli && ctx.desk.is_none() && !ctx.ai_session;
-        let r = match crate::grant::offering(offer, || (t.run)(ctx, &args)) {
+        let run = |ctx: &mut Ctx| match crate::grant::offering(offer, || (t.run)(ctx, &args)) {
             Ok(r) => r,
             Err(e) => Res::err(e),
+        };
+        // in the shared browser what presses and types waits for its turn at the keyboard, and
+        // what it opens is this agent's
+        let r = if matches!(name, "act" | "input") && crate::share::here() {
+            crate::web::claiming(std::time::Duration::ZERO, || {
+                if name == "input" {
+                    crate::web::focus_mine(&args);
+                }
+                run(ctx)
+            })
+            .unwrap_or_else(Res::err)
+        } else {
+            run(ctx)
         };
         // a key, a press or a page change may have taken a window of the lent browser to one
         // of its own pages before its title says so: the next scan reads it again

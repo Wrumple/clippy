@@ -53,7 +53,7 @@ clippy works another way:
 - Apps that draw everything themselves (games, canvases) are read with OCR and screenshots.
 - `web` drives a real browser with a profile of its own: Edge, Chrome, Brave, Firefox or
   whichever you have. Pages come back as text with refs to click and fill. You sign in to a site
-  yourself, once.
+  yourself, once. Several agents can use it at the same time, each in a window of its own.
 - Before it buys, posts, sends or uploads anything, a Yes / No box on your screen shows what is
   about to go out. Only your own click answers Yes.
 - Password managers, a browser on your own profile, password fields and apps you list as private
@@ -199,7 +199,8 @@ going out, and only your click answers it.
 **Signing in.** clippy's browser starts with no sign-ins. When a site needs one, a window of its own
 comes up on your screen, on top, in a teal frame: "Sign in to linkedin.com for Clippy". Sign in
 there with "Keep me signed in" ticked. clippy sees when you are in, closes the window by itself
-and tells the agent; from then on the site is used hidden. If you signed in somewhere else, the
+and tells the agent; from then on the site is used hidden, by all your agents, also at the same
+time (in Firefox one at a time). If you signed in somewhere else, the
 agent is told that nothing happened yet. clippy looks only at where the page stands (a sign-in
 form, a code, the site); the agent never types or sees your password.
 

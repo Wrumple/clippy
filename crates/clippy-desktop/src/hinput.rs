@@ -125,7 +125,11 @@ pub fn key_target(top: HWND) -> HWND {
     // SAFETY: a sized out-struct; the thread id comes from the window.
     unsafe {
         let tid = GetWindowThreadProcessId(top, None);
-        if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.0.is_null() {
+        if GetGUIThreadInfo(tid, &mut gti).is_ok()
+            && !gti.hwndFocus.0.is_null()
+            // (the shared browser's windows have one thread: its focus may be in another agent's)
+            && !crate::share::foreign(gti.hwndFocus)
+        {
             return gti.hwndFocus;
         }
     }

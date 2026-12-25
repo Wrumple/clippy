@@ -5,7 +5,7 @@
 //! theirs, and nobody knew when it was done. The owner signed in to the site in their own
 //! browser, said so, and the agent met the sign-in page again, twice.
 //!
-//! So a helper process (`<program> signin-watch <desktop>`, started by `web action=owner`)
+//! So a helper process (`<program> signin-watch <desktop> <site>`, started by `web action=owner`)
 //! stays with that window until it is gone:
 //! - it brings it up above the owner's windows, in the middle of the screen the pointer is on
 //!   (never taking the keyboard), again each time they turn to another window, until they have
@@ -16,7 +16,8 @@
 //!   second step, a page that still offers "Sign in", or the site itself) and tells nobody
 //!   what is on it. Once the site shows itself signed in ([`Progress`]), it closes the window
 //!   as the owner would, so the browser writes its cookies;
-//! - it keeps what it saw in the ticket ([`Ticket`], `signin.json` in the settings folder):
+//! - it keeps what it saw in the site's ticket ([`Ticket`], `signin-<site>.json` in the settings
+//!   folder; two sites can be asked for at once):
 //!   `web action=signed_in` and the next `web action=open` read it, in any process.
 //!
 //! It never types, presses or reads a box in that window.
@@ -63,6 +64,10 @@ pub struct Ticket {
     pub step: String,
     /// Seconds since 1970 when the window was put up.
     pub at: u64,
+    /// The agent that asked for it ([`crate::share::Whose::agent`]).
+    pub agent: u64,
+    /// The window is minimized: the owner may not know it is there.
+    pub minimized: bool,
 }
 
 fn now_s() -> u64 {
@@ -80,12 +85,20 @@ impl Ticket {
             state: "waiting".into(),
             step: String::new(),
             at: now_s(),
+            agent: crate::share::me().agent,
+            minimized: false,
         }
+    }
+
+    /// The site's part of its file name ([`site_base`]).
+    pub fn key(&self) -> String {
+        site_base(&self.url)
     }
 
     fn json(&self) -> Value {
         json!({"pid": self.pid, "born": self.born.to_string(), "url": self.url,
-               "state": self.state, "step": self.step, "at": self.at})
+               "state": self.state, "step": self.step, "at": self.at,
+               "agent": self.agent.to_string(), "minimized": self.minimized})
     }
 
     fn from_json(v: &Value) -> Option<Ticket> {
@@ -97,6 +110,8 @@ impl Ticket {
             state: s("state")?,
             step: s("step")?,
             at: v.get("at")?.as_u64()?,
+            agent: s("agent")?.parse().ok()?,
+            minimized: v.get("minimized")?.as_bool()?,
         })
     }
 
@@ -135,6 +150,22 @@ fn base(host: &str) -> String {
         2
     };
     parts[n.saturating_sub(keep)..].join(".")
+}
+
+/// The site of an address, as its profile folder and its ticket are named (pure): the part of
+/// the host its owner registered, a number address whole.
+pub fn site_base(url: &str) -> String {
+    match crate::gate::host_of(url) {
+        Some(h) if h.contains('.') && !h.contains(' ') => {
+            if h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                h
+            } else {
+                base(&h)
+            }
+        }
+        Some(h) if !h.contains(' ') => h,
+        _ => "other".into(),
+    }
 }
 
 /// Whether two addresses are pages of one site (pure).
@@ -201,34 +232,53 @@ impl Progress {
     }
 }
 
-/// How long there is no window of the browser's before the owner is taken to have closed it (a
-/// site may close one and open the next).
-const GONE: Duration = Duration::from_millis(1500);
-/// How long the owner is in the window before it stops coming up above the others.
-const BEEN_IN: Duration = Duration::from_millis(2500);
-
-fn ticket_file() -> Option<std::path::PathBuf> {
-    // this crate's tests: a file of the test run's own
+fn tickets_dir() -> Option<std::path::PathBuf> {
+    // this crate's tests: a folder of the test run's own
     #[cfg(test)]
     let d = Some(std::env::temp_dir().join(format!("clippy-test-signin-{}", std::process::id())));
     #[cfg(not(test))]
     let d = crate::desktop::settings_dir();
-    d.map(|d| d.join("signin.json"))
+    d
 }
 
-/// The last sign-in's ticket. One left "waiting" by a helper that is gone reads as what it is:
-/// closed, once its browser is.
-pub fn ticket() -> Option<Ticket> {
-    let text = std::fs::read_to_string(ticket_file()?).ok()?;
-    let mut t = Ticket::from_json(&serde_json::from_str(&text).ok()?)?;
-    if now_s().saturating_sub(t.at) > TICKET_HOLDS_S {
-        return None;
-    }
-    if t.state == "waiting" && crate::private::created(t.pid) != t.born {
+fn ticket_file(key: &str) -> Option<std::path::PathBuf> {
+    Some(tickets_dir()?.join(format!("signin-{key}.json")))
+}
+
+fn read_ticket(f: &std::path::Path) -> Option<Ticket> {
+    let text = std::fs::read_to_string(f).ok()?;
+    let t = Ticket::from_json(&serde_json::from_str(&text).ok()?)?;
+    (now_s().saturating_sub(t.at) <= TICKET_HOLDS_S).then_some(t)
+}
+
+/// The sign-ins under way or lately ended, the newest first.
+pub fn tickets() -> Vec<Ticket> {
+    let Some(dir) = tickets_dir().and_then(|d| std::fs::read_dir(d).ok()) else {
+        return Vec::new();
+    };
+    let mut v: Vec<Ticket> = dir
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("signin-") && n.ends_with(".json")
+        })
+        .filter_map(|e| read_ticket(&e.path()))
+        .collect();
+    v.sort_by_key(|t| std::cmp::Reverse(t.at));
+    v
+}
+
+/// The ticket of the site `key` ([`site_base`]), else the newest. One left "waiting" by a helper
+/// that is gone reads as what it is: closed, once its browser is.
+pub fn ticket(key: Option<&str>) -> Option<Ticket> {
+    let mut t = match key {
+        Some(k) => read_ticket(&ticket_file(k)?)?,
+        None => tickets().into_iter().next()?,
+    };
+    if t.state == "waiting" && !crate::private::running(t.pid, t.born) {
         // (the helper writes its last word just after the browser is gone)
         std::thread::sleep(Duration::from_millis(600));
-        let again = std::fs::read_to_string(ticket_file()?).ok()?;
-        t = Ticket::from_json(&serde_json::from_str(&again).ok()?)?;
+        t = read_ticket(&ticket_file(&t.key())?)?;
         if t.state == "waiting" {
             t.state = "closed".into();
         }
@@ -236,8 +286,18 @@ pub fn ticket() -> Option<Ticket> {
     Some(t)
 }
 
+/// The sign-in an agent means that names a site or none: its own newest.
+pub fn my_ticket(key: Option<&str>) -> Option<Ticket> {
+    if key.is_some() {
+        return ticket(key);
+    }
+    let me = crate::share::me().agent;
+    let mine = tickets().into_iter().find(|t| t.agent == me)?;
+    ticket(Some(&mine.key()))
+}
+
 pub fn keep(t: &Ticket) -> Result<(), String> {
-    let f = ticket_file().ok_or("LOCALAPPDATA is not set")?;
+    let f = ticket_file(&t.key()).ok_or("LOCALAPPDATA is not set")?;
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
@@ -247,12 +307,18 @@ pub fn keep(t: &Ticket) -> Result<(), String> {
     std::fs::rename(&tmp, &f).map_err(|e| format!("{}: {e}", f.display()))
 }
 
-/// The ticket goes: the browser is hidden again, or closed by the agent.
-pub fn forget() {
-    if let Some(f) = ticket_file() {
+/// The site's ticket goes: a new sign-in there begins, or the agent gave it up.
+pub fn forget(key: &str) {
+    if let Some(f) = ticket_file(key) {
         let _ = std::fs::remove_file(f);
     }
 }
+
+/// How long the owner is in the window before it stops coming up above the others.
+const BEEN_IN: Duration = Duration::from_millis(2500);
+/// How long there is no window of the browser's before the owner is taken to have closed it (a
+/// site may close one and open the next).
+const GONE: Duration = Duration::from_millis(1500);
 
 /// The frame's two lines (pure): what is asked, and what the owner should know.
 pub fn words(site: &str, step: Option<Step>, v: Verdict) -> (String, &'static str) {
@@ -519,8 +585,13 @@ fn belong(frame: HWND, browser: HWND) {
 /// Put the sign-in window above the others, the keyboard left where it is. (A Chromium window
 /// kept "always on top" from outside only with the frame belonging to it; without, it came up
 /// once: hence again at each turn to another window.) `place`: also in
-/// the middle of the screen the pointer is on.
+/// the middle of the screen the pointer is on, `step` places down and right of it (beside another
+/// site's sign-in).
 pub fn raise(h: HWND, place: bool) {
+    raise_at(h, place, 0);
+}
+
+fn raise_at(h: HWND, place: bool, step: i32) {
     // SAFETY: moves of a window by handle; the point is this call's own.
     unsafe {
         // (a browser may open it maximized, as its last one was)
@@ -535,6 +606,13 @@ pub fn raise(h: HWND, place: bool) {
             let (work, dpi) = work_area_at(Some((p.x, p.y)), h);
             let px = |v: i32| v * dpi / 96;
             r = window_at(work, (px(SIZE.0), px(SIZE.1)), px(SIDE), px(HEAD));
+            let by = px(44) * step;
+            r = Rect::xywh(
+                (r.l + by).min(work.r - r.w()),
+                (r.t + by).min(work.b - r.h()),
+                r.w(),
+                r.h(),
+            );
             r = win::outer_for(r, win::frame_of(h), win::outer_of(h));
         } else {
             flags |= SWP_NOMOVE | SWP_NOSIZE;
@@ -543,11 +621,13 @@ pub fn raise(h: HWND, place: bool) {
     }
 }
 
-/// `<program> signin-watch <desktop>`: stay with the sign-in the ticket names until its window is
-/// gone.
+/// `<program> signin-watch <desktop> <site>`: stay with the site's sign-in until its window is gone.
 pub fn watch_main(args: &[String]) -> i32 {
-    let desktop = args.first().map_or("Default", String::as_str).to_string();
-    match watch(&desktop) {
+    let (Some(desktop), Some(site)) = (args.first(), args.get(1)) else {
+        eprintln!("signin-watch <desktop> <site>");
+        return 2;
+    };
+    match watch(desktop, site) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
@@ -576,9 +656,9 @@ fn on<T: Send + 'static>(
 }
 
 /// [`watch_main`]'s work, on a thread of its own on `desktop`.
-pub fn watch(desktop: &str) -> Result<(), String> {
+pub fn watch(desktop: &str, site: &str) -> Result<(), String> {
     crate::util::process_setup();
-    let t = ticket().ok_or("no sign-in is waiting")?;
+    let t = ticket(Some(site)).ok_or("no sign-in is waiting")?;
     let d = desktop.to_string();
     on(desktop, move || stay(t, &d))
         .join()
@@ -587,7 +667,7 @@ pub fn watch(desktop: &str) -> Result<(), String> {
 }
 
 fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
-    let alive = |t: &Ticket| crate::private::created(t.pid) == t.born;
+    let alive = |t: &Ticket| crate::private::running(t.pid, t.born);
     let until = Instant::now() + Duration::from_secs(20);
     let browser = loop {
         if let Some(h) = crate::web::handed_windows(t.pid, t.born).first() {
@@ -602,7 +682,11 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
     let site = t.site();
     let frame = make_frame()?;
     belong(frame, browser);
-    raise(browser, true);
+    let beside = tickets()
+        .iter()
+        .filter(|o| o.state == "waiting" && o.pid != t.pid && alive(o))
+        .count();
+    raise_at(browser, true, beside.min(6) as i32);
     let show = |step: Option<Step>, v: Verdict| {
         let (title, line) = words(&site, step, v);
         FACE.with(|f| {
@@ -659,6 +743,8 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
     let mut closing: Option<Instant> = None;
     let mut gone: Option<Instant> = None;
     let mut been_in = false;
+    // whether the owner was ever in it: only then a minimized window is their doing
+    let mut touched = false;
     let mut in_since: Option<Instant> = None;
     let mut front = 0;
     let mut at = browser;
@@ -682,10 +768,25 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
         // one for a while or have minimized it: from then on it is a window like any other. (A
         // browser takes the front for a moment as it starts, by itself: that is not the owner.)
         // SAFETY: a query on a window by handle.
-        if !been_in && !unsafe { IsIconic(at) }.as_bool() {
+        let iconic = unsafe { IsIconic(at) }.as_bool();
+        if iconic != t.minimized {
+            t.minimized = iconic;
+            let _ = keep(&t);
+        }
+        // minimized before the owner was ever in it (by another program, or with every window
+        // at once): they may never have seen it
+        if iconic && !touched {
+            raise(at, false);
+        }
+        if !been_in && !iconic {
             let now = win::foreground();
-            if now != 0 && win::pid_of(HWND(now as *mut _)) == t.pid {
-                been_in = in_since.get_or_insert(Instant::now()).elapsed() > BEEN_IN;
+            let theirs = now != 0 && win::pid_of(HWND(now as *mut _)) == t.pid;
+            if theirs {
+                let since = in_since.get_or_insert(Instant::now()).elapsed();
+                touched |= since > Duration::from_millis(400);
+                // a "Sign in with ..." window of the site's is not to wait behind this one
+                let popup = now != at.0 as isize && now != frame.0 as isize;
+                been_in = since > BEEN_IN || popup;
                 if been_in {
                     for h in [at, frame] {
                         // SAFETY: a restack of two windows by handle.
@@ -700,6 +801,9 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
                                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                             )
                         };
+                    }
+                    if popup {
+                        raise(HWND(now as *mut _), false);
                     }
                 }
             } else {
@@ -763,7 +867,7 @@ fn stay(mut t: Ticket, desktop: &str) -> Result<(), String> {
         t.state = if done { "signed-in" } else { "closed" }.into();
     }
     // (an agent that took the browser back has thrown the ticket away: it stays away)
-    if ticket_file().is_some_and(|f| f.exists()) {
+    if ticket_file(&t.key()).is_some_and(|f| f.exists()) {
         keep(&t)?;
     }
     Ok(())
@@ -857,6 +961,15 @@ mod tests {
             assert!(!same_site(a, b), "{a} {b}");
         }
         assert_eq!(site_name("https://www.linkedin.com/in/me/"), "linkedin.com");
+        for (url, site) in [
+            ("https://www.linkedin.com/in/me/", "linkedin.com"),
+            ("https://mail.google.com/", "google.com"),
+            ("http://127.0.0.1:8799/home", "127.0.0.1"),
+            ("http://localhost:3000/", "localhost"),
+            ("file:///C:/x.html", "other"),
+        ] {
+            assert_eq!(site_base(url), site, "{url}");
+        }
     }
 
     #[test]

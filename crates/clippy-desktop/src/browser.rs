@@ -215,7 +215,7 @@ pub fn by_name(word: &str) -> Option<&'static Kind> {
 
 /// A kind by its profile key (`msedge`, `chrome`) (pure).
 pub fn by_key(key: &str) -> Option<&'static Kind> {
-    let base = key.split('-').next().unwrap_or(key);
+    let base = key.split(['-', '@']).next().unwrap_or(key);
     KINDS.iter().find(|k| k.key.eq_ignore_ascii_case(base))
 }
 

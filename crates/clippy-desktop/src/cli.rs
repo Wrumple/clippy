@@ -669,10 +669,9 @@ fn browser_cmd(rest: &[String]) -> i32 {
                 && !running.eq_ignore_ascii_case(&c.key)
             {
                 println!(
-                    "clippy's browser is running as {}: {} starts after {} web action=close",
+                    "clippy's browser is running as {}: an agent with a page there stays in it until it closes the page; the next one gets {}",
                     crate::browser::by_key(&running).map_or(running.as_str(), |k| k.label),
-                    c.kind.label,
-                    brand().program
+                    c.kind.label
                 );
             }
             0
@@ -782,6 +781,8 @@ pub fn run(argv: &[String]) -> i32 {
         Some("ghost-run") => crate::ghost::keeper_main(&argv[1..]),
         #[cfg(windows)]
         Some("signin-watch") => crate::signin::watch_main(&argv[1..]),
+        #[cfg(windows)]
+        Some("web-keep") => crate::share::keep_main(&argv[1..]),
         #[cfg(windows)]
         Some("headless") => headless_cmd(argv.get(1).map(String::as_str)),
         #[cfg(windows)]

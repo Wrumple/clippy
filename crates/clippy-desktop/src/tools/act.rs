@@ -650,6 +650,38 @@ pub(crate) fn type_into(
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    // a box the page had only just made (or makes again as a form goes on) loses letters typed
+    // meanwhile: once it is calm it is given the whole text again, twice at most. One that is
+    // a plain box takes it whole; an editor is typed into again, a few letters at a time
+    let mut tries = 0;
+    while away && norm(&now) != wanted && tries < 2 {
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(500));
+        let u = ctx.uia()?;
+        if let Ok(n) = u.current(el) {
+            now = n.value.unwrap_or_default();
+        }
+        if norm(&now) == wanted {
+            break;
+        }
+        let facts = u.editor_facts(el)?;
+        if facts.kind == "Edit" && !facts.children {
+            u.act(el, "set_value", &json!({"value": want}))?;
+        } else {
+            if !u.take_focus(el, &root) {
+                break;
+            }
+            u.select_text(el, true)?;
+            for piece in want.chars().collect::<Vec<_>>().chunks(12) {
+                hinput::send_text(h, &piece.iter().collect::<String>())?;
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        if let Ok(n) = ctx.uia()?.current(el) {
+            now = n.value.unwrap_or_default();
+        }
+    }
     let n = value.chars().count();
     if norm(&now) == wanted {
         return Ok(if value.is_empty() && replace {
